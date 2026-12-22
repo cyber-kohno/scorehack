@@ -34,6 +34,7 @@ const GROUPS: &[&[&str]] = &[
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Degree {
     index: usize,
+    accidental: i8,
     symbol: &'static str,
 }
 
@@ -78,7 +79,12 @@ impl Degree {
     }
 
     fn label(self) -> String {
-        format!("{}{}", ROMAN[self.index], self.symbol)
+        let accidental = match self.accidental {
+            1 => "#",
+            -1 => "♭",
+            _ => "",
+        };
+        format!("{accidental}{}{}", ROMAN[self.index], self.symbol)
     }
 }
 
@@ -145,6 +151,7 @@ struct ChordView {
     sounding_end: u32,
     tail_offset: i8,
     pitch_classes: u16,
+    borrowed: bool,
     root_pitch_class: Option<u8>,
     bass: Option<u8>,
     label: String,
@@ -240,6 +247,10 @@ pub enum Edit {
     ChangeSymbol {
         at: u32,
         direction: usize,
+    },
+    ChangeRoot {
+        at: u32,
+        direction: i8,
     },
     SetEvent {
         at: u32,
@@ -496,11 +507,23 @@ impl Editor {
         let Some(degree) = slot.degree else {
             return 0;
         };
-        let root = self.root(start, degree.index);
+        let root = self.degree_root(start, degree);
         crate::music::intervals(degree.symbol)
             .expect("validated chord symbol")
             .iter()
             .fold(0, |mask, tone| mask | (1 << ((root + tone) % 12)))
+    }
+
+    fn chord_is_borrowed(&self, start: u32, slot: &Slot) -> bool {
+        if slot.degree.is_none() {
+            return false;
+        }
+        let key = self.key_at(start).1;
+        let tones = self.chord_pitch_classes(start, slot);
+        (0..12).any(|pitch| pitch_class_matches(pitch, tones) && !pitch_is_in_scale(pitch, key))
+            || slot
+                .bass
+                .is_some_and(|bass| !pitch_is_in_scale(self.root(start, bass as usize), key))
     }
 
     fn rebuild_keys(&mut self, from: u32) {
@@ -559,6 +582,60 @@ impl Editor {
         let key = self.key_at(at).1;
         let scale = if key < 12 { SCALE } else { MINOR_SCALE };
         (key as u8 % 12 + scale[index]) % 12
+    }
+
+    fn degree_root(&self, at: u32, degree: Degree) -> u8 {
+        let tonic = self.key_at(at).1 % 12;
+        (tonic as i16 + i16::from(SCALE[degree.index]) + i16::from(degree.accidental))
+            .rem_euclid(12) as u8
+    }
+
+    fn degree_root_name(&self, at: u32, degree: Degree) -> &'static str {
+        const SHARPS: [&str; 12] = [
+            "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+        ];
+        let pitch = usize::from(self.degree_root(at, degree));
+        if degree.accidental > 0 {
+            SHARPS[pitch]
+        } else {
+            timeline::PITCHES[pitch]
+        }
+    }
+
+    fn change_root(&self, at: u32, direction: i8) -> Result<Option<Delta>, String> {
+        if !matches!(direction, -1 | 1) {
+            return Err("Invalid root direction.".into());
+        }
+        let mut slot = self.slot(at)?;
+        let scale = SCALE;
+        let degree = match slot.degree {
+            None => Degree {
+                index: 0,
+                accidental: 0,
+                symbol: "",
+            },
+            Some(old) => {
+                let next =
+                    i16::from(scale[old.index]) + i16::from(old.accidental) + i16::from(direction);
+                if !(0..12).contains(&next) {
+                    return Ok(None);
+                }
+                // Spell chromatic steps with sharps going up and flats going down.
+                let index = if direction > 0 {
+                    scale.iter().rposition(|&n| i16::from(n) <= next)
+                } else {
+                    scale.iter().position(|&n| i16::from(n) >= next)
+                }
+                .expect("chromatic step within the octave");
+                Degree {
+                    index,
+                    accidental: (next - i16::from(scale[index])) as i8,
+                    ..old
+                }
+            }
+        };
+        slot.degree = Some(degree);
+        Ok(Some(self.chord_edit(at, slot)))
     }
 
     fn slot(&self, at: u32) -> Result<Slot, String> {
@@ -627,23 +704,17 @@ impl Editor {
             .range(first..=through.saturating_add(8))
             .map(|(&start, slot)| {
                 let degree = slot.degree;
-                let root_pitch_class = degree.map(|d| self.root(start, d.index));
+                let root_pitch_class = degree.map(|d| self.degree_root(start, d));
                 let next = self.next(start);
                 let end = next.map_or(start + slot.tail, |(at, _)| at);
-                let resolved =
-                    degree
-                        .zip(root_pitch_class)
-                        .map_or_else(String::new, |(d, root)| {
-                            let mut label =
-                                format!("{}{}", timeline::PITCHES[root as usize], d.symbol);
-                            if let Some(bass) = slot.bass {
-                                label.push('/');
-                                label.push_str(
-                                    timeline::PITCHES[self.root(start, bass as usize) as usize],
-                                );
-                            }
-                            label
-                        });
+                let resolved = degree.map_or_else(String::new, |d| {
+                    let mut label = format!("{}{}", self.degree_root_name(start, d), d.symbol);
+                    if let Some(bass) = slot.bass {
+                        label.push('/');
+                        label.push_str(timeline::PITCHES[self.root(start, bass as usize) as usize]);
+                    }
+                    label
+                });
                 ChordView {
                     start,
                     end,
@@ -651,6 +722,7 @@ impl Editor {
                     sounding_end: slot.sounding_end(end) as u32,
                     tail_offset: slot.tail_offset,
                     pitch_classes: self.chord_pitch_classes(start, slot),
+                    borrowed: self.chord_is_borrowed(start, slot),
                     root_pitch_class,
                     bass: slot.bass,
                     label: degree.map_or_else(|| "N.C.".into(), Degree::label),
@@ -1119,8 +1191,23 @@ impl Editor {
                     (true, true) => MINOR_SEVENTHS,
                 };
                 let symbol = *table.get(index).ok_or("Invalid degree.")?;
-                slot.degree = Some(Degree { index, symbol });
+                let accidental = if minor {
+                    (i16::from(MINOR_SCALE[index]) - i16::from(SCALE[index])) as i8
+                } else {
+                    0
+                };
+                slot.degree = Some(Degree {
+                    index,
+                    accidental,
+                    symbol,
+                });
                 self.chord_edit(at, slot)
+            }
+            Edit::ChangeRoot { at, direction } => {
+                let Some(delta) = self.change_root(at, direction)? else {
+                    return Ok(());
+                };
+                delta
             }
             Edit::ChangeSymbol { at, direction } => {
                 let mut slot = self.slot(at)?;
@@ -1519,7 +1606,7 @@ impl Editor {
                 continue;
             }
             let Some(degree) = slot.degree else { continue };
-            let root = self.root(at, degree.index);
+            let root = self.degree_root(at, degree);
             let tones = crate::music::intervals(degree.symbol).expect("validated chord symbol");
             keys.extend(tones.iter().map(|offset| PlaybackNote {
                 start,
@@ -1617,6 +1704,110 @@ fn next_matching_pitch(pitch: u8, direction: i8, matches: impl Fn(u8) -> bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chord_borrowing_checks_all_tones_against_the_local_scale() {
+        let mut editor = Editor::default();
+        assert!(!editor.view(0, 16, 0).unwrap().chords[0].borrowed);
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 0,
+                seventh: true,
+            })
+            .unwrap();
+        assert!(!editor.view(0, 16, 0).unwrap().chords[0].borrowed);
+        editor
+            .edit(Edit::ChangeSymbol {
+                at: 0,
+                direction: 2,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::ChangeSymbol {
+                at: 0,
+                direction: 3,
+            })
+            .unwrap();
+        assert!(editor.view(0, 16, 0).unwrap().chords[0].borrowed);
+        editor
+            .edit(Edit::ChangeSymbol {
+                at: 0,
+                direction: 2,
+            })
+            .unwrap();
+        assert!(!editor.view(0, 16, 0).unwrap().chords[0].borrowed);
+        editor.edit(Edit::SetInitialKey { value: 12 }).unwrap();
+        assert!(editor.view(0, 16, 0).unwrap().chords[0].borrowed);
+        editor.edit(Edit::Undo).unwrap();
+        assert!(!editor.view(0, 16, 0).unwrap().chords[0].borrowed);
+    }
+
+    #[test]
+    fn root_steps_use_directional_spelling_and_preserve_chord_quality() {
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 0,
+                seventh: true,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::ChangeRoot {
+                at: 0,
+                direction: 1,
+            })
+            .unwrap();
+        let view = editor.view(0, 16, 0).unwrap();
+        assert_eq!(view.chords[0].label, "#ⅠM7");
+        assert_eq!(view.chords[0].resolved, "C♯M7");
+        assert_eq!(editor.preview().bass[0].pitch, 37);
+        editor
+            .edit(Edit::ChangeRoot {
+                at: 0,
+                direction: 1,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::ChangeRoot {
+                at: 0,
+                direction: -1,
+            })
+            .unwrap();
+        let view = editor.view(0, 16, 0).unwrap();
+        assert_eq!(view.chords[0].label, "♭ⅡM7");
+        assert_eq!(view.chords[0].resolved, "D♭M7");
+        let bytes = editor.encode().unwrap();
+        let restored = Editor::decode(&bytes).unwrap();
+        assert_eq!(restored.encode().unwrap(), bytes);
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].resolved, "DM7");
+        editor.edit(Edit::Redo).unwrap();
+        assert_eq!(editor.encode().unwrap(), bytes);
+    }
+
+    #[test]
+    fn minor_root_steps_use_the_same_chromatic_spelling() {
+        let mut editor = Editor::default();
+        editor.edit(Edit::SetInitialKey { value: 12 }).unwrap();
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 1,
+                seventh: false,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::ChangeRoot {
+                at: 0,
+                direction: 1,
+            })
+            .unwrap();
+        let view = editor.view(0, 16, 0).unwrap();
+        assert_eq!(view.chords[0].label, "#Ⅱm-5");
+        assert_eq!(view.chords[0].resolved, "D♯m-5");
+    }
 
     #[test]
     fn melody_edits_stay_within_the_outline_even_in_no_chord_blocks() {

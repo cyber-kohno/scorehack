@@ -11,7 +11,7 @@
 
   type Chord = {
     start: number; end: number; sounding: number; sounding_end: number; tail_offset: number
-    pitch_classes: number
+    pitch_classes: number; borrowed: boolean
     root_pitch_class: number | null
     bass: number | null; label: string; resolved: string; related: (string | null)[]
   }
@@ -143,7 +143,7 @@
   const colors = {
     sheet: '#111722', ruler: '#1a2332', line: '#253247', measure: '#43536c',
     label: '#9aacc6', text: '#edf4ff', mint: '#7ce3c6', amber: '#ffc683',
-    darkKey: '#151e2d', lightKey: '#192434', chord: '#243953', active: '#315b59', outOfScale: '#d7b947', preview: '#45a8ff',
+    darkKey: '#151e2d', lightKey: '#192434', chord: '#243953', active: '#315b59', outOfScale: '#d7b947', borrowedChord: '#ffe35a', preview: '#45a8ff',
     cursorAvailable: '#a6e568', cursorBlocked: '#ff6666', chromaticChordTone: '#e9a1e3',
     dimmedNote: { inScale: '#58a290', chromaticChordTone: '#a473a4', outOfScale: '#988437' },
   }
@@ -549,8 +549,8 @@
       ctx.beginPath()
       ctx.rect(left, chordLaneTop, right - left, chordLaneHeight)
       ctx.clip()
-      text(item.label, left + 9, chordLaneTop + 16, 14)
-      text(item.resolved, left + 9, chordLaneTop + 31, 10, colors.label)
+      text(item.label, left + 9, chordLaneTop + 16, 14, item.borrowed ? colors.borrowedChord : colors.text)
+      text(item.resolved, left + 9, chordLaneTop + 31, 10, item.borrowed ? colors.borrowedChord : colors.label)
       ctx.restore()
     })
     ctx.restore()
@@ -1177,6 +1177,8 @@
     } else if (mode === 'Harmony') {
       if (hold === 'f' && (left || right)) {
         edit = { kind: 'resizeChord', at: tick, delta: direction }
+      } else if (hold === 'f' && (up || down)) {
+        edit = { kind: 'changeRoot', at: tick, direction }
       } else if (hold === 'g' && (left || right || up || down)) {
         if ((left || right) && view?.next_chord == null) return
         edit = { kind: left || right ? 'offsetChordTail' : 'changeBass', at: tick, delta: direction }
@@ -1465,7 +1467,7 @@
       <div class="popup cursor-palette" aria-label="Chord duration" bind:this={chordPalette}>
         <strong>Chord duration</strong>
         <span>{chord ? `${chord.end - chord.start} sixteenths · ${chord.resolved || 'N.C.'}` : 'Select a chord slot'}</span>
-        <small>← → Shorten / Lengthen by one beat</small>
+        <small>← → Shorten / Lengthen by one beat · ↑ ↓ Root by semitone</small>
       </div>
     {:else if chordHold === 'g' && mode === 'Harmony'}
       <div class="popup cursor-palette" aria-label="Chord timing" bind:this={chordPalette}>
@@ -1520,7 +1522,7 @@
 {/if}
 <footer>
   <div class="keys">
-    {#if mode === 'Harmony'}<span><kbd>A</kbd> Insert chord</span><span><kbd>Del</kbd> Delete chord</span><span><kbd>1–7</kbd> Degree</span><span><kbd>C/F/G</kbd> + arrows</span><span><kbd>M</kbd> Events</span>
+    {#if mode === 'Harmony'}<span><kbd>A</kbd> Insert chord</span><span><kbd>Del</kbd> Delete chord</span><span><kbd>1–7</kbd> Degree</span><span><kbd>F</kbd> + ↑ ↓ Root</span><span><kbd>C/F/G</kbd> + arrows</span><span><kbd>M</kbd> Events</span>
     {:else if mode === 'Events'}<span><kbd>↑ ↓</kbd> Lane</span><span><kbd>← →</kbd> Navigate</span><span><kbd>Shift</kbd> + arrows Move</span><span><kbd>Enter</kbd> Edit</span>
     {:else if mode === 'Melody'}<span><kbd>A</kbd> Add</span><span><kbd>1–3</kbd> {inputLabel}</span><span><kbd>E/D/F</kbd> + ← →</span><span><kbd>C</kbd> + ↑ ↓ Scale</span><span><kbd>C+Shift</kbd> + ↑ ↓ Chord</span><span><kbd>X</kbd> + ↑ ↓</span><span><kbd>W</kbd> Pronunciation</span><span><kbd>Del</kbd> Remove</span>
     {:else}<span><kbd>↑ ↓</kbd> Track</span><span><kbd>V</kbd> Mute</span><span><kbd>Shift+V</kbd> Solo</span><span><kbd>Del</kbd> Delete</span>{/if}

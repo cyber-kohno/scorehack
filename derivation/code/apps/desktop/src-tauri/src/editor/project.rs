@@ -1,6 +1,6 @@
 use super::*;
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,11 +55,17 @@ fn is_false(value: &bool) -> bool {
 #[serde(deny_unknown_fields)]
 struct ChordRecord {
     degree: Option<(usize, String)>,
+    #[serde(default, skip_serializing_if = "is_zero_accidental")]
+    accidental: i8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     offset: Option<i8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tail_offset: Option<i8>,
     bass: Option<u8>,
+}
+
+fn is_zero_accidental(value: &i8) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +102,7 @@ impl Editor {
                 advance: positions.peek().map_or(0, |&next| next - at),
                 chord: self.chords.get(&at).map(|slot| ChordRecord {
                     degree: slot.degree.map(|d| (d.index, d.symbol.to_owned())),
+                    accidental: slot.degree.map_or(0, |d| d.accidental),
                     offset: None,
                     tail_offset: (slot.tail_offset != 0).then_some(slot.tail_offset),
                     bass: slot.bass,
@@ -147,11 +154,11 @@ impl Editor {
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let project: Project =
             serde_json::from_slice(bytes).map_err(|error| format!("Invalid project: {error}"))?;
-        let legacy = project.version < VERSION;
+        let legacy = project.version < 4;
         let requested_track_order = project.track_order;
         let version = project.version;
         let tracks = match (version, project.tracks, project.melody) {
-            (3 | VERSION, Some(tracks), None) => tracks,
+            (3 | 4 | VERSION, Some(tracks), None) => tracks,
             (2, None, Some(notes)) => vec![TrackRecord {
                 info: Track::initial().info,
                 notes,
@@ -195,10 +202,14 @@ impl Editor {
                         .flat_map(|group| group.iter().copied())
                         .find(|candidate| *candidate == symbol)
                         .ok_or("Invalid chord symbol.")?;
-                    if index >= SCALE.len() {
+                    if index >= SCALE.len() || !(-1..=1).contains(&record.accidental) {
                         return Err("Invalid chord degree.".into());
                     }
-                    Some(Degree { index, symbol })
+                    Some(Degree {
+                        index,
+                        accidental: record.accidental,
+                        symbol,
+                    })
                 } else {
                     None
                 };
@@ -371,6 +382,27 @@ impl Editor {
             }
         }
         editor.validate_structure()?;
+        // Earlier projects stored minor degrees relative to the natural minor scale.
+        // Chromatic degree spelling uses major-scale intervals, as in ScoreHack.
+        if version < 5 {
+            let minor_chords = editor
+                .chords
+                .keys()
+                .copied()
+                .filter(|&at| editor.key_at(at).1 >= 12)
+                .collect::<Vec<_>>();
+            for at in minor_chords {
+                if let Some(degree) = editor
+                    .chords
+                    .get_mut(&at)
+                    .and_then(|slot| slot.degree.as_mut())
+                {
+                    degree.accidental = (i16::from(MINOR_SCALE[degree.index])
+                        - i16::from(SCALE[degree.index]))
+                        as i8;
+                }
+            }
+        }
         Ok(editor)
     }
 }
@@ -378,6 +410,29 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_four_minor_degrees_keep_their_pitch_when_loaded() {
+        let mut editor = Editor::default();
+        editor.edit(Edit::SetInitialKey { value: 12 }).unwrap();
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 2,
+                seventh: false,
+            })
+            .unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&editor.encode().unwrap()).unwrap();
+        data["version"] = 4.into();
+        data["outline"][0]["chord"]
+            .as_object_mut()
+            .unwrap()
+            .remove("accidental");
+        let restored = Editor::decode(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(restored.view(0, 16, 0).unwrap().chords[0].resolved, "E♭");
+        assert_eq!(restored.encode().unwrap(), editor.encode().unwrap());
+    }
 
     #[test]
     fn project_round_trip_preserves_relative_events_and_performance() {
