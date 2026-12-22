@@ -29,6 +29,7 @@ fn viewport(
     }
     let mut meter_anchor = None;
     let mut edited_note = None;
+    let mut transposition = None;
     if let Some(edit) = edit {
         if files.busy() {
             return Err("A file operation is in progress.".into());
@@ -47,7 +48,7 @@ fn viewport(
             Edit::SetNotePron { at, .. } => Some(*at),
             _ => None,
         };
-        editor.edit_on_track(edit, track_id)?;
+        transposition = editor.edit_on_track(edit, track_id)?;
         edited_note = target.and_then(|at| editor.note_at(track_id, at));
     }
     let at = edited_note
@@ -56,6 +57,7 @@ fn viewport(
     let mut view = editor.view_track(from, through, at, track_id)?;
     view.meter_move_target = meter_anchor.and_then(|id| editor.anchor_position(id));
     view.edited_note = edited_note;
+    view.transposition = transposition;
     Ok(view)
 }
 

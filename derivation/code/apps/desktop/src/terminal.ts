@@ -4,7 +4,7 @@ export type FileResult =
   | { kind: 'done'; name: string; title_updated: boolean }
 
 export type TerminalScope =
-  | 'global' | 'outline' | 'outline/events' | 'outline/harmony'
+  | 'global' | 'outline' | 'outline/section' | 'outline/block'
   | 'track' | 'track/select' | 'track/edit' | 'track/melody' | 'track/list'
 export type TerminalCategory = TerminalScope | 'System'
 export type TerminalEntry = { kind: 'command' | 'info' | 'error'; text: string; category?: TerminalCategory }
@@ -17,6 +17,7 @@ export type TerminalOption = {
   name: string
   description: string
   takesValue?: boolean
+  optionalValue?: boolean
   valueName?: string
   required?: boolean
   values?: readonly string[]
@@ -30,8 +31,10 @@ export type TerminalArgument = {
 }
 
 export type TrackCommand =
+  | { kind: 'setInitialScale'; scale: string; follow?: 'nearest' | 'up' | 'down' }
   | { kind: 'addMidiTrack'; name: string; method: 'vocal'; instrument: string | null }
-  | { kind: 'setTrackInstrument'; name: string; instrument: string | null }
+  | { kind: 'setTrackInstrument'; name: string; instrument: string | null; scope?: TerminalScope }
+  | { kind: 'setActiveTrackInstrument'; instrument: string | null }
   | { kind: 'renameTrack'; name: string; new_name: string }
 
 export function trackCommandDefinitions(
@@ -41,6 +44,29 @@ export function trackCommandDefinitions(
   const name = { name: 'name', required: true, description: 'An existing track name.', suggestions: trackNames }
   return [
     ...commandDefinitions,
+    {
+      name: 'initial', scopes: ['outline/block'], description: 'Set initial song properties.',
+      subcommands: [{
+        name: 'scale', scopes: ['outline/block'], description: 'Set the initial key and scale.',
+        action: 'setInitialScale',
+        arguments: [{
+          name: 'key_scale', required: true, description: 'A supported fifth-circle key and scale.',
+          values: KEY_SCALE_CANDIDATES,
+        }],
+        options: [{
+          name: '--follow', description: 'Transpose all track melodies. Omit the direction for the nearest pitch shift that fits.',
+          takesValue: true, optionalValue: true, valueName: 'up|down', values: ['up', 'down'],
+        }],
+      }],
+    },
+    {
+      name: 'inst', scopes: ['track/edit'], description: 'Change the active track SoundFont instrument.',
+      action: 'setActiveTrackInstrument',
+      arguments: [{
+        name: 'instrument', required: true, description: 'A SoundFont instrument or none to clear it.',
+        values: [...instruments, 'none'],
+      }],
+    },
     {
       name: 'add', scopes, description: 'Add a track.',
       subcommands: [{
@@ -107,6 +133,13 @@ export const commandDefinitions: readonly TerminalCommandDefinition[] = [
   { name: 'restart', scopes: ['global'], description: 'Restart the application process.', action: 'restart' },
 ]
 
+export const KEY_SCALE_CANDIDATES = [
+  'c_major', 'g_major', 'd_major', 'a_major', 'e_major', 'b_major', 'f_sharp_major', 'c_sharp_major',
+  'f_major', 'bb_major', 'eb_major', 'ab_major', 'db_major', 'gb_major', 'cb_major',
+  'a_minor', 'e_minor', 'b_minor', 'f_sharp_minor', 'c_sharp_minor', 'g_sharp_minor', 'd_sharp_minor',
+  'd_minor', 'g_minor', 'c_minor', 'f_minor', 'bb_minor', 'eb_minor', 'ab_minor',
+] as const
+
 function isAvailable(definition: TerminalCommandDefinition, scope: TerminalScope) {
   return definition.scopes.some(item => item === 'global' || item === scope || scope.startsWith(`${item}/`))
 }
@@ -165,6 +198,7 @@ function completionContext(prefixTokens: string[], token: string, scope: Termina
   for (const part of remaining) {
     if (pendingOption && !part.startsWith('--')) { pendingOption = undefined; continue }
     if (part.startsWith('--')) {
+      pendingOption = undefined
       const option = optionByName(current, part)
       if (!option || seenOptions.has(part)) continue
       seenOptions.add(part)
@@ -173,7 +207,9 @@ function completionContext(prefixTokens: string[], token: string, scope: Termina
     }
     argIndex++
   }
-  if (pendingOption) return { label: pendingOption.valueName ?? 'VALUE', options: pendingOption.values ?? [] }
+  if (pendingOption && !(pendingOption.optionalValue && token.startsWith('-'))) {
+    return { label: pendingOption.valueName ?? 'VALUE', options: pendingOption.values ?? [] }
+  }
 
   const argument = current.arguments?.[argIndex]
   const options = (current.options ?? []).filter(item => !seenOptions.has(item.name)).map(item => item.name)
@@ -216,16 +252,22 @@ function nodeAtTokens(tokens: readonly string[], scope: TerminalScope, definitio
 function describeParameters(items: readonly (TerminalArgument | TerminalOption)[] | undefined) {
   if (!items?.length) return '  None'
   return items.map(item => {
-    const value = 'takesValue' in item && item.takesValue ? ` <${item.valueName ?? 'value'}>` : ''
+    const value = 'takesValue' in item ? optionValueUsage(item) : ''
     const requirement = item.required ? 'required' : 'optional'
     return `  ${item.name}${value} (${requirement}) · ${item.description}`
   }).join('\n')
 }
 
+function optionValueUsage(option: TerminalOption) {
+  if (!option.takesValue) return ''
+  const name = option.valueName ?? 'value'
+  return option.optionalValue ? ` [${name}]` : ` <${name}>`
+}
+
 function usage(definition: TerminalCommandDefinition, prefix: readonly string[] = []) {
   const args = (definition.arguments ?? []).map(arg => arg.required ? `<${arg.name}>` : `[${arg.name}]`)
   const options = (definition.options ?? []).map(option => {
-    const value = option.takesValue ? ` <${option.valueName ?? 'value'}>` : ''
+    const value = optionValueUsage(option)
     return option.required ? `${option.name}${value}` : `[${option.name}${value}]`
   })
   const children = definition.subcommands?.length ? definition.subcommands.map(item => item.name).join('|') : ''
@@ -297,10 +339,15 @@ export function parseInvocation(
     if (!option) fail(definition, path, `Unknown option "${token}".`)
     if (token in optionValues) fail(definition, path, `Duplicate option "${token}".`)
     if (option.takesValue) {
-      const value = remaining.shift()
-      if (!value || value.startsWith('--')) fail(definition, path, `Option "${token}" requires <${option.valueName ?? 'value'}>.`)
-      if (option.values?.length && !option.values.includes(value)) fail(definition, path, `Invalid value "${value}" for ${token}.`)
-      optionValues[token] = value
+      const value = remaining[0]
+      if (!value || value.startsWith('--')) {
+        if (!option.optionalValue) fail(definition, path, `Option "${token}" requires <${option.valueName ?? 'value'}>.`)
+        optionValues[token] = true
+      } else {
+        remaining.shift()
+        if (option.values?.length && !option.values.includes(value)) fail(definition, path, `Invalid value "${value}" for ${token}.`)
+        optionValues[token] = value
+      }
     } else optionValues[token] = true
   }
   for (let index = 0; index < (definition.arguments ?? []).length; index++) {
@@ -325,6 +372,13 @@ export function parseCommand(
 ): GlobalCommand | 'clear' | { help: string } | TrackCommand {
   const invocation = parseInvocation(line, scope, definitions)
   if (invocation.action === 'help') return { help: invocation.positionals[0] ?? commandHelp(scope) }
+  if (invocation.action === 'setInitialScale') {
+    const follow = invocation.options['--follow']
+    return {
+      kind: 'setInitialScale', scale: invocation.positionals[0],
+      follow: follow === true ? 'nearest' : follow === 'up' || follow === 'down' ? follow : undefined,
+    }
+  }
   if (invocation.action === 'save' && invocation.options['--as'] === true) return 'save --as'
   if (invocation.action === 'restart') return 'restart'
   if (invocation.action === 'open' || invocation.action === 'save' || invocation.action === 'clear') return invocation.action
@@ -334,7 +388,10 @@ export function parseCommand(
     return { kind: 'addMidiTrack', name, method: value, instrument: typeof instrument === 'string' ? instrument : null }
   }
   if (invocation.action === 'setTrackInstrument') {
-    return { kind: 'setTrackInstrument', name, instrument: value === 'none' ? null : value }
+    return { kind: 'setTrackInstrument', name, instrument: value === 'none' ? null : value, scope: 'track/select' }
+  }
+  if (invocation.action === 'setActiveTrackInstrument') {
+    return { kind: 'setActiveTrackInstrument', instrument: invocation.positionals[0] === 'none' ? null : invocation.positionals[0] }
   }
   if (invocation.action === 'renameTrack') return { kind: 'renameTrack', name, new_name: value }
   throw new Error(`Unsupported command action "${invocation.action}".`)

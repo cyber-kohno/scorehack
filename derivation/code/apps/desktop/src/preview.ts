@@ -1,47 +1,31 @@
-import Soundfont from 'soundfont-player'
+import { accompanimentSoundfonts, loadedSoundfont, type Instrument, type SoundfontInstrument } from './soundfonts'
 
 export type Note = { start: number; end: number; pitch: number }
-export type SoundfontInstrument = { source: 'soundfont'; name: string }
 export type Preview = {
   tracks: { instrument: SoundfontInstrument; notes: Note[]; volume: number }[]
   accompaniment_volume: number
   keys: Note[]; bass: Note[]; tempos: [number, number][]; start: number; end: number
 }
-type Instrument = Awaited<ReturnType<typeof Soundfont.instrument>>
 type Part = { player: Instrument; notes: Note[]; gain: number; next: number }
-let context: AudioContext | undefined
-const instruments = new Map<string, Promise<Instrument>>()
 
-export function prepare() {
-  context ??= new AudioContext()
-  const audio = context
-  return audio.resume().then(() => audio)
-}
-
-function loadInstrument(audio: AudioContext, name: string) {
-  const cached = instruments.get(name)
-  if (cached) return cached
-  const player = Soundfont.instrument(audio, name).catch(error => {
-    instruments.delete(name)
-    throw new Error(`Could not load ${name}. ${String(error)}`)
-  })
-  instruments.set(name, player)
-  return player
-}
-
-export function loadPreview(audio: AudioContext, preview: Preview): Promise<Part[]> {
-  // Preserve the previous preview balance at the default volume of 80%.
+export function previewParts(preview: Preview) {
   const parts = preview.tracks.map(({ instrument, notes, volume }) => ({
-    name: instrument.name, notes, gain: 0.95 * (volume / 100),
+    name: instrument.name, notes, gain: 5 * (volume / 100),
   }))
   const accompaniment = preview.accompaniment_volume / 100
   parts.push(
-    { name: 'acoustic_grand_piano', notes: preview.keys, gain: 0.35 * accompaniment },
-    { name: 'acoustic_bass', notes: preview.bass, gain: 0.675 * accompaniment },
+    { name: accompanimentSoundfonts.keys, notes: preview.keys, gain: 5 * accompaniment },
+    { name: accompanimentSoundfonts.bass, notes: preview.bass, gain: 5 * accompaniment },
   )
-  return Promise.all(parts.filter(part => part.gain > 0 && part.notes.length).map(async ({ name, notes, gain }) => ({
-    player: await loadInstrument(audio, name), notes, gain, next: 0,
-  })))
+  return parts.filter(part => part.gain > 0 && part.notes.length)
+}
+
+export function prepareParts(parts: ReturnType<typeof previewParts>): Part[] {
+  return parts.map(({ name, notes, gain }) => {
+    const player = loadedSoundfont(name)
+    if (!player) throw new Error(`SoundFont "${name}" is unavailable.`)
+    return { player, notes, gain, next: 0 }
+  })
 }
 
 export function play(

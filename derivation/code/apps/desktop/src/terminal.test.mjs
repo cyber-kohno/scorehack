@@ -81,10 +81,10 @@ test('parse errors identify missing values, invalid values, duplicate options, a
 
 test('existing global commands retain their established CLI behavior', () => {
   assert.equal(parseCommand('open', 'track/edit'), 'open')
-  assert.equal(parseCommand('save', 'outline/harmony'), 'save')
+  assert.equal(parseCommand('save', 'outline/block'), 'save')
   assert.equal(parseCommand('save --as', 'track/select'), 'save --as')
   assert.equal(parseCommand('restart', 'track/edit'), 'restart')
-  assert.equal(parseCommand('clear', 'outline/events'), 'clear')
+  assert.equal(parseCommand('clear', 'outline/section'), 'clear')
   assert.match(parseCommand('help save', 'track/edit').help, /Usage: save/)
   assert.throws(() => parseCommand('save --unknown', 'track/edit'), /Unknown option/)
 })
@@ -98,6 +98,11 @@ test('registered track commands use the current track names and built-in SoundFo
   assert.deepEqual(candidates('mod inst v'), ['vo1'])
   assert.deepEqual(candidates('mod inst vo1 flu'), ['flute', 'pan_flute'])
   assert.deepEqual(candidates('add midi vo1 vocal --inst '), instruments)
+  assert.deepEqual(candidates('inst piano', 'track/edit'), instruments.filter(instrument => instrument.includes('piano')))
+  assert.deepEqual(candidates('inst ', 'track/edit'), instruments.concat('none'))
+  assert.match(commandHelp('track/edit', 'inst', defs), /inst <instrument>/)
+  assert.throws(() => parseCommand('inst made_up', 'track/edit', defs), /Invalid value/)
+  assert.throws(() => parseCommand('inst flute', 'track/select', defs), /unavailable in track\/select/)
   const optionValue = 'add midi vo1 vocal --inst '
   assert.equal(inputPart(optionValue, optionValue.length, scope, defs).label, 'instrument')
   assert.deepEqual(candidates('add '), ['midi'])
@@ -109,6 +114,12 @@ test('registered track commands use the current track names and built-in SoundFo
   })
   assert.equal(parseCommand('add midi vo2 vocal', scope, defs).instrument, null)
   assert.equal(parseCommand('mod inst vo1 none', scope, defs).instrument, null)
+  assert.deepEqual(parseCommand('inst flute', 'track/edit', defs), {
+    kind: 'setActiveTrackInstrument', instrument: 'flute',
+  })
+  assert.deepEqual(parseCommand('inst none', 'track/edit', defs), {
+    kind: 'setActiveTrackInstrument', instrument: null,
+  })
   assert.deepEqual(parseCommand('mod name vo1 lead', scope, defs), {
     kind: 'renameTrack', name: 'vo1', new_name: 'lead',
   })
@@ -129,4 +140,18 @@ test('completion matches text anywhere in available command names and argument v
   const fluteDefs = trackCommandDefinitions(['vo1'], ['flute', 'pan_flute'])
   const exactWithAlternatives = 'mod inst vo1 flute'
   assert.deepEqual(commandCandidates(exactWithAlternatives, exactWithAlternatives.length, 'track/select', fluteDefs), ['flute', 'pan_flute'])
+})
+test('initial scale supports optional follow direction, completion, and help', () => {
+  const scope = 'outline/block'
+  const defs = trackCommandDefinitions([], [])
+  const line = 'initial scale d_major'
+  for (const [suffix, follow] of [['', undefined], [' --follow', 'nearest'], [' --follow up', 'up'], [' --follow down', 'down']]) {
+    assert.deepEqual(parseCommand(line + suffix, scope, defs), { kind: 'setInitialScale', scale: 'd_major', follow })
+  }
+  const candidates = text => commandCandidates(text, text.length, scope, defs)
+  assert.deepEqual(candidates(line + ' --f'), ['--follow'])
+  assert.deepEqual(candidates(line + ' --follow '), ['up', 'down'])
+  assert.match(commandHelp(scope, 'initial scale', defs), /\[--follow \[up\|down\]\]/)
+  assert.throws(() => parseCommand(line + ' --follow sideways', scope, defs), /Invalid value/)
+  assert.throws(() => parseCommand(line + ' --follow --follow up', scope, defs), /Duplicate option/)
 })

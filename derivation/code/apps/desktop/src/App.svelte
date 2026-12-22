@@ -3,7 +3,8 @@
   import { invoke } from '@tauri-apps/api/core'
   import ChoiceDialog from './ChoiceDialog.svelte'
   import { moveDialogSelection, openDialog, type Dialog, type DialogChoice } from './dialog'
-  import { play, prepare, loadPreview, type Preview, type SoundfontInstrument } from './preview'
+  import { play, prepareParts, previewParts, type Preview } from './preview'
+  import { accompanimentSoundfonts, loadedSoundfont, loadSoundfont, previewSoundfont, resumeAudio, type SoundfontInstrument } from './soundfonts'
   import { canInsertMelodyNote, cursorFitsOutline, gridStart, isChordPitch, lastCursorStart, nextPitchInChord, nextPitchInScale, noteInStep, pronunciationToKana, stepCursor, unitForCursorAt, unitForNote, unitTicks, type InputUnit, type MelodyHold, type VocalNote } from './melody'
   import { activeTokenRange, commandCandidates, inputPart, parseCommand, trackCommandDefinitions, type FileResult, type GlobalCommand, type TerminalEntry, type TerminalPrompt, type TerminalScope, type TrackCommand } from './terminal'
   import soundfontNames from '../src-tauri/src/editor/soundfont-names.json'
@@ -26,8 +27,10 @@
     duration_factors: { at: number; length: number }[]
   }
   type View = {
+    transposition: { semitones: number; tracks: string[] } | null
     meter_move_target: number | null
     chord_start: number; previous_chord: number | null; next_chord: number | null; chord_end: number
+    previous_section: number | null; next_section: number | null
     outline_end: number; outline_end_meter: [number, number]
     chords: Chord[]; notes: NoteView[]; events: TimelineEvent[]; context: TimelineEvent[]
     edited_note: VocalNote | null; note_previous: VocalNote | null; note_here: VocalNote | null; note_next: VocalNote | null
@@ -43,16 +46,17 @@
   type Edit = ({ kind: string } & Record<string, number | boolean | string | null | Modulation | TempoChange | NoteEdge | NoteRef>) | TrackCommand
   type LyricInput = { at: number; id: number; value: string; cursor: number }
   let view = $state.raw<View>()
-  let mode = $state<'Harmony' | 'Events' | 'Melody' | 'Tracks'>('Harmony')
-  let lastOutlineMode = $state<'Harmony' | 'Events'>('Harmony')
-  const workspace = $derived(mode === 'Harmony' || mode === 'Events' ? 'Outline' : 'Track')
+  let mode = $state<'Block' | 'Section' | 'Melody' | 'Tracks'>('Block')
+  let lastOutlineMode = $state<'Block' | 'Section'>('Block')
+  const workspace = $derived(mode === 'Block' || mode === 'Section' ? 'Outline' : 'Track')
   const terminalScope = $derived<TerminalScope>(
-    mode === 'Harmony' ? 'outline/harmony' : mode === 'Events' ? 'outline/events' : mode === 'Tracks' ? 'track/select' : 'track/edit',
+    mode === 'Block' ? 'outline/block' : mode === 'Section' ? 'outline/section' : mode === 'Tracks' ? 'track/select' : 'track/edit',
   )
   let eventKind = $state(1)
   let menu = $state(false)
   let dialog = $state<Dialog>()
   let eventEditor = $state<EventEditor>()
+  let eventPopupPosition = $state({ left: 60, top: 114 })
   let editingTrack = $state(1)
   let highlightedTrack = $state(1)
   const accompaniment = 0
@@ -75,7 +79,8 @@
   let noteRange = $state<NoteRange>()
   let lyricInput = $state<LyricInput>()
   let status = $state('Opening editor…')
-  let terminal = $state(false)
+  let terminal = $state(true)
+  let terminalWait = $state<string | undefined>('Initializing application…')
   let commandLine = $state('')
   let commandCursor = $state(0)
   let candidate = $state(-1)
@@ -91,13 +96,12 @@
   let helperPosition = $state({ left: 12, bottom: 60, maxHeight: 300 })
   const terminalDefinitions = $derived(trackCommandDefinitions(tracks.map(track => track.name), soundfontNames))
   const inputLocation = $derived(inputPart(commandLine, commandCursor, terminalScope, terminalDefinitions))
-  let fileBusy = $state(false)
   let toast = $state('')
   let toastTimer: number | undefined
   const candidates = $derived(commandCandidates(commandLine, commandCursor, terminalScope, terminalDefinitions))
   const completionToken = $derived(activeTokenRange(commandLine, commandCursor).token)
   const helperVisible = $derived(
-    terminal && !helperDismissed && !terminalPrompt && candidates.length > 0 && (commandLine.length > 0 || helperRequested),
+    terminal && !terminalWait && !helperDismissed && !terminalPrompt && candidates.length > 0 && (commandLine.length > 0 || helperRequested),
   )
   const helperLabel = $derived(
     inputLocation.label.toLowerCase(),
@@ -154,7 +158,9 @@
   )
   const inputLength = $derived(unitTicks(inputUnit, meterAt(tick)))
   const inputLabel = $derived(inputLength === 6 ? 'Dotted 1/4' : `1/${16 / inputLength}`)
-  const event = $derived(view?.events.find(item => item.at === tick && item.kind === eventKind))
+  function hasBlockEvent(kind: number) {
+    return tick > 0 && (view?.events.some(item => item.at === tick && item.kind === kind) ?? false)
+  }
   const barAt = $derived(view?.marks.filter(mark => mark.bar !== null && mark.at <= tick).at(-1))
 
   function setMode(next: typeof mode) {
@@ -165,7 +171,7 @@
       noteRange = undefined
     }
     mode = next
-    if (next === 'Harmony' || next === 'Events') lastOutlineMode = next
+    if (next === 'Block' || next === 'Section') lastOutlineMode = next
   }
 
   function positionTerminalHelper() {
@@ -210,6 +216,7 @@
   }
 
   function openEventEditor(kind: number) {
+    eventPopupPosition = { left: 8, top: 114 }
     const current = view?.events.find(item => item.at === tick && item.kind === kind)
     const value = current?.value ?? view?.context[kind].value ?? 0
     const modulation = kind === 1 && tick > 0
@@ -305,6 +312,11 @@
       const rightEdge = drawWidth - chordPalette.offsetWidth - 8
       const left = Math.max(8, Math.min(x(chord?.sounding ?? tick), rightEdge))
       chordPalette.style.setProperty('--cursor-left', `${left}px`)
+    }
+    const positionedPopup = canvas.parentElement?.querySelector<HTMLElement>('[data-cursor-popup="true"]')
+    if (positionedPopup) {
+      const left = Math.max(8, Math.min(x(chord?.sounding ?? tick), drawWidth - positionedPopup.offsetWidth - 8))
+      positionedPopup.style.setProperty('--cursor-left', `${left}px`)
     }
     const y = (value: number) => header + (127 - value) * row - cameraY
     const rect = (left: number, top: number, width: number, height: number, fill: string) => {
@@ -506,7 +518,7 @@
       const left = Math.max(gutter, x(item.at))
       const right = Math.min(gridRight, x(sectionEvents[index + 1]?.at ?? start + drawWidth / unit + 2))
       if (right <= left) return
-      const selected = !previewActive && mode === 'Events' && eventKind === 0 && tick === item.at
+      const selected = !previewActive && mode === 'Section' && tick === item.at
       rect(left, 0, right - left - 1, 24, selected ? colors.active : '#26384d')
       ctx.save()
       ctx.beginPath()
@@ -527,14 +539,13 @@
       const left = x(at)
       const right = Math.min(drawWidth, x(ordered[index + 1]?.[0] ?? start + drawWidth / unit + 2))
       if (right <= gutter || left >= drawWidth) return
-      const selected = !previewActive && mode === 'Events' && tick === at && eventKind !== 0
-      rect(left, 25, 2, 18, selected ? colors.amber : colors.mint)
+      rect(left, 25, 2, 18, colors.mint)
       ctx.save()
       ctx.beginPath()
       ctx.rect(left + 4, 24, Math.max(0, right - left - 4), 20)
       ctx.clip()
       const label = group.map(item => item.label).join(' · ')
-      text(label, left + 6, 38, 11, selected ? colors.amber : colors.label)
+      text(label, left + 6, 38, 11, colors.label)
       ctx.restore()
     })
     view?.chords.forEach(item => {
@@ -542,7 +553,7 @@
       const right = Math.min(drawWidth, x(item.sounding_end))
       if (right <= left) return
       const selected = previewPosition === undefined
-        ? mode === 'Harmony' && item.start === tick
+        ? mode === 'Block' && item.start === tick
         : item === playbackChord
       rect(left + 1, chordLaneTop, right - left - 2, chordLaneHeight, selected ? colors.active : colors.chord)
       ctx.save()
@@ -590,6 +601,43 @@
     requestAnimationFrame(() => { if (terminalScroll) terminalScroll.scrollTop = terminalScroll.scrollHeight })
   }
 
+  async function preloadSoundfonts(names: Iterable<string>, scope = terminalScope) {
+    const missing = [...new Set(names)].filter(name => !loadedSoundfont(name))
+    terminalWait = 'Loading SoundFonts…'
+    appendTerminal('info', missing.length
+      ? `Loading SoundFonts: ${missing.join(', ')}`
+      : 'SoundFonts already loaded; verifying selection.', scope)
+    const results = await Promise.allSettled(missing.map(loadSoundfont))
+    for (const result of results) {
+      if (result.status === 'rejected') appendTerminal('error', String(result.reason), scope)
+    }
+    return results.every(result => result.status === 'fulfilled')
+  }
+
+  function projectSoundfonts() {
+    return [
+      ...Object.values(accompanimentSoundfonts),
+      ...tracks.flatMap(track => track.instrument ? [track.instrument.name] : []),
+    ]
+  }
+
+  async function initialize() {
+    appendTerminal('info', 'Starting application initialization.', terminalScope)
+    try {
+      await read()
+      const loaded = await preloadSoundfonts(projectSoundfonts())
+      appendTerminal('info', loaded
+        ? 'Application initialization finished.'
+        : 'Application initialization finished with SoundFont errors.', terminalScope)
+      status = 'Ready'
+    } catch (error) {
+      appendTerminal('error', String(error), terminalScope)
+      status = 'Initialization failed'
+    } finally {
+      terminalWait = undefined
+    }
+  }
+
   async function runFile(command: GlobalCommand, discard = false) {
     if (command === 'restart') {
       appendTerminal('info', 'Restarting application.', terminalScope)
@@ -600,7 +648,7 @@
       }
       return
     }
-    fileBusy = true
+    terminalWait = command === 'open' ? 'Opening project…' : 'Saving project…'
     try {
       const result = command === 'open'
         ? await invoke<FileResult>('open_project', { discard })
@@ -631,24 +679,77 @@
           focusedNoteId = undefined
           noteRange = undefined
           editingTrack = highlightedTrack = 1
-          setMode('Harmony')
+          setMode('Block')
           cameraX = targetX = 0
           coverage = { from: -1, through: -1 }
           contextAt = -1
           await read()
         }
         appendTerminal('info', `${command === 'open' ? 'Opened' : 'Saved'} ${result.name}${result.title_updated ? '' : ' · Window title unavailable'}`, terminalScope)
+        if (command === 'open' && await preloadSoundfonts(projectSoundfonts())) {
+          appendTerminal('info', 'Project SoundFonts ready.', terminalScope)
+        }
       }
     } catch (error) {
       appendTerminal('error', String(error), terminalScope)
     } finally {
-      fileBusy = false
+      terminalWait = undefined
     }
   }
 
   async function runTrackCommand(command: TrackCommand) {
-    const scope = 'track/select'
+    const scope = 'scope' in command && command.scope ? command.scope : terminalScope
     try {
+      if (command.kind === 'setInitialScale') {
+        const keyIds: Record<string, number> = {
+          c: 0, c_sharp: 1, db: 1, d: 2, d_sharp: 3, eb: 3, e: 4,
+          f: 5, f_sharp: 6, gb: 6, g: 7, g_sharp: 8, ab: 8,
+          a: 9, a_sharp: 10, bb: 10, b: 11, cb: 11,
+        }
+        const [tonic, quality] = command.scale.split(/_(?=major$|minor$)/)
+        const pitchClass = keyIds[tonic]
+        if (pitchClass === undefined) throw new Error(`Unsupported scale "${command.scale}".`)
+        const value = pitchClass + (quality === 'minor' ? 12 : 0)
+        const result = await read(command.follow
+          ? { kind: 'setInitialKeyFollowing', value, follow: command.follow }
+          : { kind: 'setInitialKey', value })
+        appendTerminal('info', `Initial scale set to ${command.scale}.`, scope)
+        if (result?.transposition) {
+          const { semitones, tracks } = result.transposition
+          const direction = semitones > 0 ? 'up' : 'down'
+          const amount = Math.abs(semitones)
+          appendTerminal('info', `Transposed ${tracks.join(', ')} ${direction} ${amount} ${amount === 1 ? 'semitone' : 'semitones'}.`, scope)
+        }
+        return
+      }
+      if (command.kind === 'setActiveTrackInstrument') {
+        const activeTrack = tracks.find(track => track.id === editingTrack)
+        if (!activeTrack) throw new Error('No active track is available.')
+        await runTrackCommand({
+          kind: 'setTrackInstrument', name: activeTrack.name,
+          instrument: command.instrument, scope: 'track/edit',
+        })
+        return
+      }
+      if (command.kind === 'addMidiTrack' && command.instrument) {
+        if (!await preloadSoundfonts([command.instrument], scope)) return
+        await read(command)
+        appendTerminal('info', `Set SoundFont "${command.instrument}" on track "${command.name}".`, scope)
+        const added = tracks.find(track => track.name === command.name)
+        if (added && mode === 'Tracks') {
+          highlightedTrack = added.id
+          focusedNoteId = undefined
+          await read()
+        }
+        appendTerminal('info', `Added MIDI track ${command.name}`, scope)
+        return
+      }
+      if (command.kind === 'setTrackInstrument' && command.instrument) {
+        if (!await preloadSoundfonts([command.instrument], scope)) return
+        await read(command)
+        appendTerminal('info', `Set SoundFont "${command.instrument}" on track "${command.name}".`, scope)
+        return
+      }
       await read(command)
       if (command.kind === 'addMidiTrack') {
         const added = tracks.find(track => track.name === command.name)
@@ -665,6 +766,8 @@
       }
     } catch (error) {
       appendTerminal('error', String(error), scope)
+    } finally {
+      terminalWait = undefined
     }
   }
 
@@ -783,8 +886,12 @@
         await read(undefined, true)
       } else {
         tick = target.start
-        setMode('Harmony')
+        if (mode !== 'Section') setMode('Block')
         await read()
+        if (mode === 'Section' && view) {
+          tick = view.context[0].at
+          await read()
+        }
       }
     })
   }
@@ -807,9 +914,9 @@
     }
     const generation = ++playGeneration
     loading = true
-    status = 'Loading SoundFont…'
+    status = 'Preparing playback…'
     // Start resuming Web Audio inside the trusted key event.
-    const audio = prepare()
+    const audio = resumeAudio()
     const preview = queue.then(() => {
       let start = 0
       if (workspace === 'Outline') start = view?.chord_start ?? tick
@@ -823,8 +930,23 @@
         status = 'No music after the cursor'
         return
       }
-      const parts = await loadPreview(audio, data)
+      const requestedParts = previewParts(data)
+      const missing = requestedParts.map(part => part.name).filter(name => !loadedSoundfont(name))
+      if (missing.length) {
+        terminal = true
+        try {
+          if (!await preloadSoundfonts(missing)) {
+            loading = false
+            status = 'SoundFont playback unavailable'
+            return
+          }
+          terminal = false
+        } finally {
+          terminalWait = undefined
+        }
+      }
       if (generation !== playGeneration) return
+      const parts = prepareParts(requestedParts)
       loading = false
       playing = true
       status = 'Playing'
@@ -865,7 +987,14 @@
     tick = target.start
     pitch = target.pitch
     await read()
+    previewFocusedNote(target.pitch)
     if (autoUnit !== undefined) inputUnit = unitForNote(target, meterAt(tick), autoUnit)
+  }
+
+  function previewFocusedNote(notePitch: number) {
+    const track = tracks.find(item => item.id === editingTrack)
+    if (!track?.instrument || track.muted || (view?.solo_track != null && view.solo_track !== editingTrack)) return
+    previewSoundfont(track.instrument.name, notePitch, 5 * track.volume / 100)
   }
 
   async function updateNote(selected: VocalNote, changes: Partial<Pick<VocalNote, 'start' | 'end' | 'pitch'>>, adjustUnit = false) {
@@ -953,6 +1082,7 @@
           tick = target.start
           pitch = target.pitch
           await read()
+          previewFocusedNote(target.pitch)
         }
       } else if (hold === 'e') {
         const target = left ? view.note_previous : selected ? view.note_next : view.note_here ?? view.note_next
@@ -994,10 +1124,16 @@
         const ref = { at: selected.start, id: selected.id }
         await read({ kind: 'moveNotePitch', from: from ? { at: from.at, id: from.id } : ref,
           to: to ? { at: to.at, id: to.id } : ref, direction, constraint: shift ? 'chord' : 'scale' })
+        const updated = view?.notes.find(item => item.id === selected.id)
+        if (updated) {
+          pitch = updated.pitch
+          previewFocusedNote(updated.pitch)
+        }
       } else {
         pitch = shift
           ? nextPitchInChord(pitch, chordTones, direction)
           : nextPitchInScale(pitch, view.context[1].value, direction)
+        previewFocusedNote(pitch)
       }
     } else if (vertical && (!hold || hold === 'x')) {
       if (noteRange) { status = 'Collapse the note range before editing a note'; return }
@@ -1005,6 +1141,7 @@
       if (next !== pitch) {
         if (selected) await updateNote(selected, { pitch: next })
         else pitch = next
+        previewFocusedNote(next)
       }
     } else if (!hold && (digit === 1 || digit === 2 || digit === 3)) {
       if (!selected) {
@@ -1074,6 +1211,10 @@
           : kind === 2 ? { kind: 'setInitialTempo', value }
           : { kind: 'setEvent', at: tick, lane: kind, value }
         await read(edit)
+        if (view && tick !== view.chord_start) {
+          tick = view.chord_start
+          await read()
+        }
         eventEditor = undefined
         status = eventNames[kind] + ' updated'
         return
@@ -1113,11 +1254,18 @@
     }
     if (menu) {
       if (key === 'Escape' || key === 'm') menu = false
-      else if (up || down) eventKind = (eventKind + (up ? 3 : 1)) % 4
+      else if (up || down) eventKind = 1 + (eventKind - 1 + (up ? 2 : 1)) % 3
       else if (key === 'Enter') {
         openEventEditor(eventKind)
         menu = false
-        setMode('Events')
+      } else if (key === 'Delete' && hasBlockEvent(eventKind)) {
+        if (await applyOutlineEdit({ kind: 'deleteEvent', at: tick, lane: eventKind })) {
+          if (view && tick !== view.chord_start) {
+            tick = view.chord_start
+            await read()
+          }
+          status = eventNames[eventKind] + ' removed'
+        }
       }
       return
     }
@@ -1134,11 +1282,16 @@
       }
       else setMode(workspace === 'Outline' ? 'Melody' : lastOutlineMode)
       focusedNoteId = undefined
-    } else if (key === 'Tab' && mode !== 'Tracks') {
-      setMode(mode === 'Events' ? 'Harmony' : 'Events')
+    } else if (key === 'Tab' && workspace === 'Outline') {
+      if (mode === 'Block') {
+        tick = view?.context[0].at ?? 0
+        setMode('Section')
+      } else setMode('Block')
       focusedNoteId = undefined
-    } else if (key === 'm' && (mode === 'Harmony' || mode === 'Events')) {
+    } else if (key === 'm' && mode === 'Block') {
       menu = true
+    } else if (key === 's' && mode === 'Block') {
+      openEventEditor(0)
     } else if (melodyHold === 'f' && workspace === 'Track' && (up || down)) {
       await read({ kind: 'adjustTrackVolume', id: viewedTrack, direction: up ? 1 : -1 })
       return
@@ -1174,7 +1327,7 @@
         focusedNoteId = undefined
         setMode('Melody')
       }
-    } else if (mode === 'Harmony') {
+    } else if (mode === 'Block') {
       if (hold === 'f' && (left || right)) {
         edit = { kind: 'resizeChord', at: tick, delta: direction }
       } else if (hold === 'f' && (up || down)) {
@@ -1198,28 +1351,20 @@
       } else if (digit) {
         edit = { kind: 'setDegree', at: tick, index: digit - 1, seventh: shift }
       }
-    } else if (mode === 'Events') {
-      if (up || down) eventKind = (eventKind + (up ? 3 : 1)) % 4
-      else if (left || right) {
-        if (shift && event) {
-          const boundaries = eventKind === 1 || eventKind === 3
-            ? view?.chords.map(item => item.start)
-            : undefined
-          const to = boundaries
-            ? (left ? boundaries.slice().reverse().find(at => at < tick) : boundaries.find(at => at > tick))
-            : Math.min(maxTick, Math.max(0, tick + direction))
-          if (to === undefined) { status = 'No boundary in this direction'; return }
-          edit = { kind: 'moveEvent', at: tick, lane: eventKind, to }
-          after = () => { tick = view?.meter_move_target ?? to }
+    } else if (mode === 'Section') {
+      if (left || right) {
+        if (melodyHold === 'd') {
+          if (tick === 0) { status = 'The first section cannot be moved'; return }
+          const to = left ? view?.previous_chord : view?.next_chord
+          if (to == null) return
+          edit = { kind: 'moveEvent', at: tick, lane: 0, to }
+          after = () => { tick = to }
         } else {
-          const items = (view?.events ?? []).filter(item => item.kind === eventKind)
-          const nearby = left ? items.reverse().find(item => item.at < tick) : items.find(item => item.at > tick)
-          tick = Math.min(maxTick, Math.max(0, !shift && nearby ? nearby.at : tick + direction))
+          tick = (left ? view?.previous_section : view?.next_section) ?? tick
         }
-      } else if (key === 'Delete' && event) {
-        edit = { kind: 'deleteEvent', at: tick, lane: eventKind }
-      } else if (key === 'Enter') {
-        openEventEditor(eventKind)
+      } else if (key === 'Delete') {
+        if (tick === 0) { status = 'The first section cannot be deleted'; return }
+        edit = { kind: 'deleteEvent', at: tick, lane: 0 }
       }
     } else {
       try {
@@ -1239,8 +1384,9 @@
     }
     after?.()
     await read()
-    if (mode === 'Harmony' && view && tick !== view.chord_start) {
-      tick = view.chord_start
+    const start = mode === 'Block' ? view?.chord_start : mode === 'Section' ? view?.context[0].at : undefined
+    if (start !== undefined && tick !== start) {
+      tick = start
       await read()
     }
   }
@@ -1290,7 +1436,7 @@
 
   async function finishStructureEdit(edit: Edit) {
     if (!await applyOutlineEdit(edit)) return
-    if (mode === 'Harmony') tick = view?.chord_start ?? tick
+    if (mode === 'Block') tick = view?.chord_start ?? tick
     await read()
     status = 'Ready'
   }
@@ -1299,7 +1445,7 @@
     event.preventDefault()
     shiftHeld = event.shiftKey
     if (event.isComposing) return
-    if (fileBusy) return
+    if (terminalWait) return
     if (terminal) { terminalKey(event); return }
     if (dialog) {
       if (event.key === 'Escape') dialog = undefined
@@ -1335,23 +1481,24 @@
       melodyHolds.clear()
       return
     }
-    if (!menu && !eventEditor && !event.ctrlKey && (mode === 'Harmony' || mode === 'Melody')) {
+    if (!menu && !eventEditor && !event.ctrlKey && (mode === 'Block' || mode === 'Melody')) {
       if (key === 'c') {
-        if (mode === 'Harmony') held = true
+        if (mode === 'Block') held = true
         else if (!event.repeat) melodyHolds.add('c')
         return
       }
     }
-    if (!menu && !eventEditor && !event.ctrlKey && mode === 'Harmony') {
+    if (!menu && !eventEditor && !event.ctrlKey && mode === 'Block') {
       if (key === 'f' || key === 'g') { chordHold = key; return }
     }
-    if (!event.ctrlKey && !event.altKey && !event.metaKey && (mode === 'Melody' || mode === 'Tracks') &&
-        (key === 'd' || key === 'e' || key === 'f' || key === 'x')) {
+    if (!event.ctrlKey && !event.altKey && !event.metaKey &&
+        ((mode === 'Section' && key === 'd') ||
+         ((mode === 'Melody' || mode === 'Tracks') && (key === 'd' || key === 'e' || key === 'f' || key === 'x')))) {
       if (!event.repeat) melodyHolds.add(key)
       return
     }
     const { code, shiftKey, ctrlKey } = event
-    if (event.repeat && (['r', 'Escape', 'Enter'].includes(key)
+    if (event.repeat && (['r', 's', 'Tab', 'Escape', 'Enter'].includes(key)
       || key === 'Delete'
       || (mode === 'Tracks' && (key === 'v' || key === 'm')))) return
     const palette = held
@@ -1376,7 +1523,7 @@
       enqueue(async () => { await read() })
     })
     observer.observe(canvas)
-    enqueue(async () => { await read(); status = 'Ready' })
+    enqueue(initialize)
     frame = requestAnimationFrame(render)
     return () => {
       observer.disconnect()
@@ -1444,32 +1591,32 @@
         <small>Romaji or kana · Enter Apply · Esc Cancel · Backspace to clear</small>
       </div>
     {:else if menu}
-      <div class="popup" aria-label="Timeline events">
+      <div class="popup cursor-palette" data-cursor-popup="true" aria-label="Timeline events">
         <strong>Timeline events</strong>
-        {#each eventNames as name, index}
-          <span class:current={index === eventKind}>{index === eventKind ? '› ' : ''}{name}</span>
+        {#each [1, 2, 3] as kind}
+          <span class:current={kind === eventKind} class:existing-event={hasBlockEvent(kind)}>{kind === eventKind ? '› ' : ''}{eventNames[kind]}</span>
         {/each}
-        <small>↑ ↓ Select · Enter Edit · Esc Close</small>
+        <small>↑ ↓ Select · Enter Edit · Del Remove · Esc Close</small>
       </div>
     {:else if eventEditor}
-      <div class="popup" aria-label="Edit timeline event">
+      <div class="popup cursor-palette" data-cursor-popup="true" aria-label="Edit timeline event">
         <strong>{eventEditor.modulation ? 'Modulation' : eventEditor.tempoChange ? 'Tempo change' : eventEditor.kind === 1 ? 'Initial key' : eventEditor.kind === 2 ? 'Initial tempo' : eventNames[eventEditor.kind]}</strong>
         <span class="current">{eventEditor.modulation ? modulationLabel(eventEditor.modulation) : eventEditor.tempoChange ? tempoLabel(eventEditor.tempoChange) : eventLabel(eventEditor.kind, eventEditor.value)}</span>
         <small>{eventEditor.modulation || eventEditor.tempoChange ? '← → Method · ↑ ↓ Amount' : eventEditor.kind === 1 ? '↑ ↓ Key · ← → Major / Minor' : 'Arrows Change value'} · Enter Apply · Esc Cancel</small>
       </div>
-    {:else if held && mode === 'Harmony'}
+    {:else if held && mode === 'Block'}
       <div class="palette cursor-palette" aria-label="Chord relationships" bind:this={chordPalette}>
         <span>↑ {chord?.related[2] ?? '—'}</span>
         <span>← {chord?.related[0] ?? '—'}</span><strong>{chord?.label ?? 'N.C.'}</strong><span>{chord?.related[1] ?? '—'} →</span>
         <span>↓ {chord?.related[3] ?? '—'}</span>
       </div>
-    {:else if chordHold === 'f' && mode === 'Harmony'}
+    {:else if chordHold === 'f' && mode === 'Block'}
       <div class="popup cursor-palette" aria-label="Chord duration" bind:this={chordPalette}>
         <strong>Chord duration</strong>
         <span>{chord ? `${chord.end - chord.start} sixteenths · ${chord.resolved || 'N.C.'}` : 'Select a chord slot'}</span>
         <small>← → Shorten / Lengthen by one beat · ↑ ↓ Root by semitone</small>
       </div>
-    {:else if chordHold === 'g' && mode === 'Harmony'}
+    {:else if chordHold === 'g' && mode === 'Block'}
       <div class="popup cursor-palette" aria-label="Chord timing" bind:this={chordPalette}>
         <strong>Chord end and bass</strong>
         <span>{chord ? `${chord.sounding_end - chord.sounding} sixteenths · Offset ${chord.tail_offset} · ${chord.resolved || 'N.C.'}` : 'Select a chord slot'}</span>
@@ -1499,9 +1646,14 @@
         </div>
       {/if}
     </div>
-    <div class="terminal-input-row" bind:this={terminalInputRow}><span class="terminal-scope">{inputLocation.detail} &gt;</span><div class="command-line" aria-label="Command input"><span>{commandLine.slice(0, commandCursor)}</span><i bind:this={terminalCaret}></i><span>{commandLine.slice(commandCursor)}</span></div>
+    <div class="terminal-input-row" bind:this={terminalInputRow}><span class="terminal-scope">{inputLocation.detail} &gt;</span>
+      {#if terminalWait}
+        <div class="command-line" role="status">{terminalWait}</div>
+      {:else}
+        <div class="command-line" aria-label="Command input"><span>{commandLine.slice(0, commandCursor)}</span><i bind:this={terminalCaret}></i><span>{commandLine.slice(commandCursor)}</span></div>
+      {/if}
     </div>
-    <div class="terminal-help"><small>Tab Show suggestions · ↑ ↓ Select · Enter Apply / Run · Shift+↑↓ Scroll log · Esc Hide / Close</small></div>
+    <div class="terminal-help"><small>{terminalWait ? 'Please wait' : 'Tab Show suggestions · ↑ ↓ Select · Enter Apply / Run · Shift+↑↓ Scroll log · Esc Hide / Close'}</small></div>
     {#if helperVisible}
       <div class="terminal-helper" role="listbox" aria-label="Command completion" style={`left:${helperPosition.left}px;bottom:${helperPosition.bottom}px;--helper-max-height:${helperPosition.maxHeight}px`}>
         <div class="helper-heading"><strong>{helperLabel}</strong></div>
@@ -1522,14 +1674,14 @@
 {/if}
 <footer>
   <div class="keys">
-    {#if mode === 'Harmony'}<span><kbd>A</kbd> Insert chord</span><span><kbd>Del</kbd> Delete chord</span><span><kbd>1–7</kbd> Degree</span><span><kbd>F</kbd> + ↑ ↓ Root</span><span><kbd>C/F/G</kbd> + arrows</span><span><kbd>M</kbd> Events</span>
-    {:else if mode === 'Events'}<span><kbd>↑ ↓</kbd> Lane</span><span><kbd>← →</kbd> Navigate</span><span><kbd>Shift</kbd> + arrows Move</span><span><kbd>Enter</kbd> Edit</span>
+    {#if mode === 'Block'}<span><kbd>A</kbd> Insert block</span><span><kbd>Del</kbd> Delete block</span><span><kbd>1–7</kbd> Degree</span><span><kbd>F</kbd> + ↑ ↓ Root</span><span><kbd>C/F/G</kbd> + arrows</span><span><kbd>M</kbd> Events</span><span><kbd>S</kbd> Section</span><span><kbd>Tab</kbd> Select section</span>
+    {:else if mode === 'Section'}<span><kbd>← →</kbd> Select section</span><span><kbd>D</kbd> + ← → Move start</span><span><kbd>Del</kbd> Delete section</span><span><kbd>Tab</kbd> Go to first block</span>
     {:else if mode === 'Melody'}<span><kbd>A</kbd> Add</span><span><kbd>1–3</kbd> {inputLabel}</span><span><kbd>E/D/F</kbd> + ← →</span><span><kbd>C</kbd> + ↑ ↓ Scale</span><span><kbd>C+Shift</kbd> + ↑ ↓ Chord</span><span><kbd>X</kbd> + ↑ ↓</span><span><kbd>W</kbd> Pronunciation</span><span><kbd>Del</kbd> Remove</span>
     {:else}<span><kbd>↑ ↓</kbd> Track</span><span><kbd>V</kbd> Mute</span><span><kbd>Shift+V</kbd> Solo</span><span><kbd>Del</kbd> Delete</span>{/if}
     {#if workspace === 'Track'}<span><kbd>F</kbd> + ↑ ↓ Volume</span>{/if}
     <span><kbd>R</kbd> Outline / Track</span><span><kbd>Shift+R</kbd> Track list</span><span><kbd>Tab</kbd> Header</span><span><kbd>Space</kbd> Play</span><span><kbd>T</kbd> Terminal</span>
   </div>
-  <div class="status" role="status">Bar {barAt?.bar ?? '—'} · {mode === 'Events' ? (event?.label ?? eventNames[eventKind]) : note ? pitchNames[note.pitch % 12] : mode === 'Melody' ? pitchNames[pitch % 12] : chord?.label ?? '—'} · {status}</div>
+  <div class="status" role="status">Bar {barAt?.bar ?? '—'} · {mode === 'Section' ? view?.context[0].label ?? '—' : note ? pitchNames[note.pitch % 12] : mode === 'Melody' ? pitchNames[pitch % 12] : chord?.label ?? '—'} · {status}</div>
 </footer>
 {#if dialog}<ChoiceDialog {dialog} />{/if}
 

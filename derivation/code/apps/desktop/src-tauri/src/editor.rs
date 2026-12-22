@@ -12,7 +12,7 @@ pub use tracks::{MidiMethod, TrackId};
 const LIMIT: u32 = 16_384;
 const CHORD_TAIL_LIMIT: i8 = 2;
 const NOTE_OUTSIDE_OUTLINE: &str =
-    "The note must fit within the outline. Add or extend a chord block in Harmony.";
+    "The note must fit within the outline. Add or extend a block in Outline.";
 const BAR: u32 = 16;
 const ROMAN: [&str; 7] = ["Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ"];
 const SCALE: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
@@ -171,6 +171,7 @@ struct NoteView {
 
 #[derive(Serialize)]
 pub struct View {
+    pub(crate) transposition: Option<Transposition>,
     pub(crate) meter_move_target: Option<u32>,
     pub(crate) edited_note: Option<Note>,
     note_previous: Option<Note>,
@@ -180,6 +181,8 @@ pub struct View {
     chord_start: u32,
     previous_chord: Option<u32>,
     next_chord: Option<u32>,
+    previous_section: Option<u32>,
+    next_section: Option<u32>,
     chord_end: u32,
     outline_end: u32,
     outline_end_meter: (u32, u16),
@@ -224,6 +227,20 @@ pub enum PitchConstraint {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransposeDirection {
+    Nearest,
+    Up,
+    Down,
+}
+
+#[derive(Serialize)]
+pub struct Transposition {
+    semitones: i16,
+    tracks: Vec<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Edit {
     InsertChord {
@@ -259,6 +276,10 @@ pub enum Edit {
     },
     SetInitialKey {
         value: u16,
+    },
+    SetInitialKeyFollowing {
+        value: u16,
+        follow: TransposeDirection,
     },
     SetModulation {
         at: u32,
@@ -394,6 +415,7 @@ enum Delta {
     InitialKey {
         before: u16,
         after: u16,
+        semitones: i16,
     },
     Modulation(Vec<Change<Modulation>>),
     InitialTempo {
@@ -800,6 +822,7 @@ impl Editor {
             .next_back()
             .map_or((0, timeline::DEFAULTS[METER]), |(&at, &meter)| (at, meter));
         Ok(View {
+            transposition: None,
             meter_move_target: None,
             edited_note: None,
             note_previous: track.and_then(|track| {
@@ -828,6 +851,19 @@ impl Editor {
                 .next_back()
                 .map(|(&at, _)| at),
             next_chord,
+            previous_section: (cursor > 0).then(|| {
+                self.events[SECTION]
+                    .range(..cursor)
+                    .next_back()
+                    .map_or(0, |(&at, _)| at)
+            }),
+            next_section: self.events[SECTION]
+                .range((
+                    std::ops::Bound::Excluded(cursor),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .map(|(&at, _)| at),
             chord_end: next_chord.unwrap_or(chord_start + slot.tail),
             outline_end,
             outline_end_meter,
@@ -1060,7 +1096,21 @@ impl Editor {
                 write(&mut self.events[METER], meter, forward);
                 write(&mut self.chords, chord, forward);
             }
-            Delta::InitialKey { before, after } => {
+            Delta::InitialKey {
+                before,
+                after,
+                semitones,
+            } => {
+                let shift = if forward { *semitones } else { -*semitones };
+                if shift != 0 {
+                    for note in self
+                        .tracks
+                        .values_mut()
+                        .flat_map(|track| track.notes.values_mut())
+                    {
+                        note.pitch = (i16::from(note.pitch) + shift) as u8;
+                    }
+                }
                 self.initial_key = if forward { *after } else { *before };
                 self.rebuild_keys(0);
             }
@@ -1148,12 +1198,48 @@ impl Editor {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn edit(&mut self, edit: Edit) -> Result<(), String> {
-        self.edit_on_track(edit, FIRST_TRACK)
+    fn initial_key_shift(&self, value: u16, follow: TransposeDirection) -> Result<i16, String> {
+        let up = ((value % 12) as i16 - (self.initial_key % 12) as i16).rem_euclid(12);
+        if up == 0 {
+            return Ok(0);
+        }
+        let down = up - 12;
+        let (min, max) = self
+            .tracks
+            .values()
+            .flat_map(|track| track.notes.values())
+            .fold((127, 0), |(min, max), note| {
+                (
+                    min.min(i16::from(note.pitch)),
+                    max.max(i16::from(note.pitch)),
+                )
+            });
+        let fits = |shift| min + shift >= 0 && max + shift <= 127;
+        let nearest = if up <= -down { [up, down] } else { [down, up] };
+        let directions = match follow {
+            TransposeDirection::Nearest => &nearest[..],
+            TransposeDirection::Up => std::slice::from_ref(&up),
+            TransposeDirection::Down => std::slice::from_ref(&down),
+        };
+        directions
+            .iter()
+            .copied()
+            .find(|shift| fits(*shift))
+            .ok_or_else(|| {
+                "Transposition would move notes outside the MIDI pitch range (0–127).".into()
+            })
     }
 
-    pub fn edit_on_track(&mut self, edit: Edit, track_id: TrackId) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn edit(&mut self, edit: Edit) -> Result<(), String> {
+        self.edit_on_track(edit, FIRST_TRACK).map(drop)
+    }
+
+    pub fn edit_on_track(
+        &mut self,
+        edit: Edit,
+        track_id: TrackId,
+    ) -> Result<Option<Transposition>, String> {
         let delta = match edit {
             Edit::Undo => {
                 if let Some(mut delta) = self.undo.pop() {
@@ -1161,7 +1247,7 @@ impl Editor {
                         .expect("undo restores a validated state");
                     self.redo.push(delta);
                 }
-                return Ok(());
+                return Ok(None);
             }
             Edit::Redo => {
                 if let Some(mut delta) = self.redo.pop() {
@@ -1169,7 +1255,7 @@ impl Editor {
                         .expect("redo restores a validated state");
                     self.undo.push(delta);
                 }
-                return Ok(());
+                return Ok(None);
             }
             Edit::InsertChord {
                 at,
@@ -1205,7 +1291,7 @@ impl Editor {
             }
             Edit::ChangeRoot { at, direction } => {
                 let Some(delta) = self.change_root(at, direction)? else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 delta
             }
@@ -1213,7 +1299,7 @@ impl Editor {
                 let mut slot = self.slot(at)?;
                 let old = slot.degree.ok_or("Select a chord first.")?;
                 let Some(symbol) = old.related().get(direction).copied().flatten() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 slot.degree = Some(Degree { symbol, ..old });
                 self.chord_edit(at, slot)
@@ -1221,6 +1307,9 @@ impl Editor {
             Edit::SetEvent { at, lane, value } => {
                 if at >= LIMIT || !timeline::valid(lane, value) {
                     return Err("Invalid timeline event.".into());
+                }
+                if lane == SECTION && !self.chords.contains_key(&at) {
+                    return Err("Place sections at a block start.".into());
                 }
                 let change = (at, self.events[lane].get(&at).copied(), Some(value));
                 let initial_slot = self.slot(0)?;
@@ -1250,11 +1339,25 @@ impl Editor {
                     return Err("Invalid initial key.".into());
                 }
                 if value == self.initial_key {
-                    return Ok(());
+                    return Ok(None);
                 }
                 Delta::InitialKey {
                     before: self.initial_key,
                     after: value,
+                    semitones: 0,
+                }
+            }
+            Edit::SetInitialKeyFollowing { value, follow } => {
+                if value >= 24 {
+                    return Err("Invalid initial key.".into());
+                }
+                if value == self.initial_key {
+                    return Ok(None);
+                }
+                Delta::InitialKey {
+                    before: self.initial_key,
+                    after: value,
+                    semitones: self.initial_key_shift(value, follow)?,
                 }
             }
             Edit::SetModulation { at, modulation } => {
@@ -1262,7 +1365,7 @@ impl Editor {
                     return Err("Invalid relative modulation.".into());
                 }
                 if !self.chords.contains_key(&at) {
-                    return Err("Modulation needs a chord boundary. Adjust chord lengths or insert a block in Harmony.".into());
+                    return Err("Modulation must start on a block. Adjust block lengths or insert a block in Outline.".into());
                 }
                 Delta::Modulation(vec![(
                     at,
@@ -1273,7 +1376,7 @@ impl Editor {
             Edit::SetInitialTempo { value } => {
                 timeline::checked_bpm(i32::from(value))?;
                 if value == self.initial_tempo {
-                    return Ok(());
+                    return Ok(None);
                 }
                 Delta::InitialTempo {
                     before: self.initial_tempo,
@@ -1283,6 +1386,9 @@ impl Editor {
             Edit::SetTempoChange { at, change } => {
                 if at == 0 || at >= LIMIT {
                     return Err("Place tempo changes after the start.".into());
+                }
+                if !self.chords.contains_key(&at) {
+                    return Err("Place tempo changes at a block start.".into());
                 }
                 Delta::Tempo(vec![(
                     at,
@@ -1300,10 +1406,13 @@ impl Editor {
                     .get(&at)
                     .ok_or("Select a tempo change first.")?;
                 if at == to {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if to == 0 || to >= LIMIT || self.tempo_changes.contains_key(&to) {
                     return Err("Choose an empty tempo position after the start.".into());
+                }
+                if !self.chords.contains_key(&to) {
+                    return Err("Move the tempo change to a block start.".into());
                 }
                 Delta::Tempo(vec![(at, Some(change), None), (to, None, Some(change))])
             }
@@ -1320,7 +1429,7 @@ impl Editor {
                     .get(&at)
                     .ok_or("Select a modulation first.")?;
                 if at == to {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if to == 0 || to >= LIMIT || self.modulations.contains_key(&to) {
                     return Err("Choose an empty modulation position after the start.".into());
@@ -1338,10 +1447,29 @@ impl Editor {
                 Delta::Modulation(vec![(at, Some(change), None)])
             }
             Edit::MoveEvent { at, lane, to } => {
+                if lane == SECTION {
+                    if at == 0 {
+                        return Err("The first section cannot be moved.".into());
+                    }
+                    let previous = self.events[SECTION]
+                        .range(..at)
+                        .next_back()
+                        .map_or(0, |(&at, _)| at);
+                    let next = self.events[SECTION]
+                        .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+                        .next()
+                        .map_or(self.harmony_end(), |(&at, _)| at);
+                    if to <= previous || to >= next || !self.chords.contains_key(&to) {
+                        return Err(
+                            "Move the section to a block start between its neighboring sections."
+                                .into(),
+                        );
+                    }
+                }
                 let map = self.events.get(lane).ok_or("Invalid event lane.")?;
                 let value = *map.get(&at).ok_or("Select an event first.")?;
                 if at == to {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if to >= LIMIT || map.contains_key(&to) {
                     return Err("Choose an empty event position.".into());
@@ -1349,6 +1477,9 @@ impl Editor {
                 Delta::Event(lane, vec![(at, Some(value), None), (to, None, Some(value))])
             }
             Edit::DeleteEvent { at, lane } => {
+                if at == 0 && matches!(lane, SECTION | METER) {
+                    return Err("The initial section or meter cannot be deleted.".into());
+                }
                 let value = self
                     .events
                     .get(lane)
@@ -1365,12 +1496,12 @@ impl Editor {
             Edit::OffsetChordTail { at, delta } => {
                 let mut slot = self.slot(at)?;
                 if self.next(at).is_none() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let offset = i16::from(slot.tail_offset) + i16::from(delta);
                 let limit = i16::from(CHORD_TAIL_LIMIT);
                 if !(-limit..=limit).contains(&offset) || offset == i16::from(slot.tail_offset) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 slot.tail_offset = offset as i8;
                 self.chord_edit(at, slot)
@@ -1466,7 +1597,7 @@ impl Editor {
                     .filter(|(before, after)| before.pitch != after.pitch)
                     .collect::<Vec<_>>();
                 if changes.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 Delta::NoteChanges(track_id, changes)
             }
@@ -1486,7 +1617,7 @@ impl Editor {
                     pron: old.pron.clone(),
                 };
                 if note == old {
-                    return Ok(());
+                    return Ok(None);
                 }
                 self.validate_note(track_id, &note)?;
                 Delta::Note(track_id, Some(old), Some(note))
@@ -1495,7 +1626,7 @@ impl Editor {
                 let old = self.selected_note(track_id, at, id)?;
                 let pron = pron.as_deref().map(pronunciation::validate).transpose()?;
                 if old.pron == pron {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let mut note = old.clone();
                 note.pron = pron;
@@ -1508,27 +1639,27 @@ impl Editor {
             } => self.add_midi_track(name, method, instrument)?,
             Edit::RenameTrack { name, new_name } => {
                 let Some(delta) = self.rename_track(name, new_name)? else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 delta
             }
             Edit::SetTrackInstrument { name, instrument } => {
                 let Some(delta) = self.set_track_instrument(name, instrument)? else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 delta
             }
             Edit::ToggleTrackMute { id } => self.toggle_track_mute(id)?,
             Edit::AdjustTrackVolume { id, direction } => {
                 let Some(delta) = self.adjust_track_volume(id, direction)? else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 delta
             }
-            Edit::ToggleTrackSolo { id } => return self.toggle_track_solo(id),
+            Edit::ToggleTrackSolo { id } => return self.toggle_track_solo(id).map(|()| None),
             Edit::MoveTrack { id, direction } => {
                 let Some(delta) = self.move_track(id, direction)? else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 delta
             }
@@ -1539,9 +1670,26 @@ impl Editor {
             other => other,
         };
         self.apply_checked(&mut delta, true)?;
+        let transposition = match &delta {
+            Delta::InitialKey { semitones, .. } if *semitones != 0 => {
+                let tracks: Vec<_> = self
+                    .track_order
+                    .iter()
+                    .filter_map(|id| {
+                        let track = &self.tracks[id];
+                        (!track.notes.is_empty()).then(|| track.info.name.clone())
+                    })
+                    .collect();
+                (!tracks.is_empty()).then_some(Transposition {
+                    semitones: *semitones,
+                    tracks,
+                })
+            }
+            _ => None,
+        };
         self.undo.push(delta);
         self.redo.clear();
-        Ok(())
+        Ok(transposition)
     }
 
     fn validate_note(&self, track_id: TrackId, note: &Note) -> Result<(), String> {
@@ -1703,6 +1851,97 @@ fn next_matching_pitch(pitch: u8, direction: i8, matches: impl Fn(u8) -> bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_key_follow_moves_all_tracks_and_undoes_as_one_edit() {
+        use super::*;
+
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::AddMidiTrack {
+                name: "lead".into(),
+                method: MidiMethod::Vocal,
+                instrument: None,
+            })
+            .unwrap();
+        let second = editor.track_order[1];
+        for id in [FIRST_TRACK, second] {
+            editor
+                .edit_on_track(
+                    Edit::InsertNote {
+                        at: 0,
+                        length: 4,
+                        pitch: 60,
+                    },
+                    id,
+                )
+                .unwrap();
+        }
+        let pitches =
+            |editor: &Editor| [FIRST_TRACK, second].map(|id| editor.note_at(id, 0).unwrap().pitch);
+        let edit =
+            serde_json::from_str(r#"{"kind":"setInitialKeyFollowing","value":2,"follow":"down"}"#)
+                .unwrap();
+        let report = editor.edit_on_track(edit, FIRST_TRACK).unwrap().unwrap();
+        assert_eq!(report.semitones, -10);
+        assert_eq!(report.tracks.len(), 2);
+        assert_eq!(report.tracks[1], "lead");
+        assert_eq!((editor.initial_key, pitches(&editor)), (2, [50, 50]));
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!((editor.initial_key, pitches(&editor)), (0, [60, 60]));
+        editor.edit(Edit::Redo).unwrap();
+        assert_eq!((editor.initial_key, pitches(&editor)), (2, [50, 50]));
+        editor.edit(Edit::Undo).unwrap();
+        let report = editor
+            .edit_on_track(
+                Edit::SetInitialKeyFollowing {
+                    value: 2,
+                    follow: TransposeDirection::Nearest,
+                },
+                FIRST_TRACK,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.semitones, 2);
+        assert_eq!((editor.initial_key, pitches(&editor)), (2, [62, 62]));
+    }
+
+    #[test]
+    fn initial_key_follow_respects_pitch_limits_before_changing_anything() {
+        use super::*;
+
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::InsertNote {
+                at: 0,
+                length: 4,
+                pitch: 127,
+            })
+            .unwrap();
+        let edit = |follow| Edit::SetInitialKeyFollowing { value: 2, follow };
+        let history = editor.undo.len();
+        assert!(editor
+            .edit(edit(TransposeDirection::Up))
+            .unwrap_err()
+            .contains("MIDI pitch range"));
+        assert_eq!(editor.initial_key, 0);
+        assert_eq!(editor.undo.len(), history);
+        assert_eq!(editor.note_at(FIRST_TRACK, 0).unwrap().pitch, 127);
+
+        editor.edit(edit(TransposeDirection::Nearest)).unwrap();
+        assert_eq!(editor.initial_key, 2);
+        assert_eq!(editor.note_at(FIRST_TRACK, 0).unwrap().pitch, 117);
+        editor.edit(Edit::Undo).unwrap();
+        editor
+            .edit(Edit::InsertNote {
+                at: 4,
+                length: 4,
+                pitch: 0,
+            })
+            .unwrap();
+        assert!(editor.edit(edit(TransposeDirection::Nearest)).is_err());
+        assert_eq!(editor.initial_key, 0);
+        assert_eq!(editor.note_at(FIRST_TRACK, 4).unwrap().pitch, 0);
+    }
     use super::*;
 
     #[test]
@@ -2360,6 +2599,26 @@ mod tests {
     fn preview_from_cursor_carries_tempo_and_clips_only_sounding_notes() {
         let mut editor = Editor::default();
         for edit in [
+            Edit::ResizeChord {
+                at: 0,
+                delta: -3,
+                allow_removal: false,
+            },
+            Edit::InsertChord {
+                at: 4,
+                length: Some(8),
+                allow_removal: false,
+            },
+            Edit::InsertChord {
+                at: 12,
+                length: Some(4),
+                allow_removal: false,
+            },
+            Edit::SetDegree {
+                at: 4,
+                index: 0,
+                seventh: false,
+            },
             Edit::SetDegree {
                 at: 0,
                 index: 0,
@@ -2402,7 +2661,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(8, 10, 65), (12, 16, 67)]
         );
-        assert_eq!((preview.bass[0].start, preview.bass[0].end), (8, 16));
+        assert_eq!((preview.bass[0].start, preview.bass[0].end), (8, 12));
         let next = editor.preview_from(10);
         assert_eq!(next.tracks[0].notes[0].start, 12);
         assert!(editor.preview_from(16).tracks[0].notes.is_empty());
@@ -2518,6 +2777,21 @@ mod tests {
     #[test]
     fn moving_an_event_is_atomic_and_undoable() {
         let mut editor = Editor::default();
+        for at in [16, 20, 24] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: Some(4),
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        assert!(editor
+            .edit(Edit::SetTempoChange {
+                at: 15,
+                change: TempoChange::Addition { amount: 12 },
+            })
+            .is_err());
         editor
             .edit(Edit::SetTempoChange {
                 at: 16,
@@ -2534,25 +2808,77 @@ mod tests {
             .edit(Edit::MoveEvent {
                 at: 16,
                 lane: TEMPO,
-                to: 24
+                to: 24,
+            })
+            .is_err());
+        assert!(editor
+            .edit(Edit::MoveEvent {
+                at: 16,
+                lane: TEMPO,
+                to: 15
             })
             .is_err());
         editor
             .edit(Edit::MoveEvent {
                 at: 16,
                 lane: TEMPO,
-                to: 15,
+                to: 20,
             })
             .unwrap();
         assert_eq!(
             editor.preview().tempos,
-            vec![(0, 108), (15, 130), (24, 160)]
+            vec![(0, 108), (20, 130), (24, 160)]
         );
         editor.edit(Edit::Undo).unwrap();
         assert_eq!(
             editor.preview().tempos,
             vec![(0, 108), (16, 130), (24, 160)]
         );
+    }
+
+    #[test]
+    fn section_navigation_and_changes_keep_block_boundaries_and_order() {
+        let mut editor = Editor::default();
+        for at in [16, 20, 24, 28] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: Some(4),
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        for (at, value) in [(0, 0), (16, 1), (28, 2)] {
+            editor
+                .edit(Edit::SetEvent {
+                    at,
+                    lane: SECTION,
+                    value,
+                })
+                .unwrap();
+        }
+        let view = editor.view(20, 24, 20).unwrap();
+        assert_eq!(view.context[SECTION].at, 16);
+        assert_eq!(view.next_section, Some(28));
+        let view = editor.view(16, 16, 16).unwrap();
+        assert_eq!(view.previous_section, Some(0));
+        let move_section = |at, to| Edit::MoveEvent {
+            at,
+            lane: SECTION,
+            to,
+        };
+        let delete_section = |at| Edit::DeleteEvent { at, lane: SECTION };
+        assert!(editor.edit(move_section(0, 20)).is_err());
+        assert!(editor.edit(delete_section(0)).is_err());
+        assert!(editor.edit(move_section(16, 17)).is_err());
+        assert!(editor.edit(move_section(16, 28)).is_err());
+        editor.edit(move_section(16, 20)).unwrap();
+        assert_eq!(editor.view(20, 24, 20).unwrap().context[SECTION].at, 20);
+        editor.edit(delete_section(20)).unwrap();
+        let view = editor.view(20, 24, 20).unwrap();
+        assert_eq!((view.context[SECTION].at, view.chord_start), (0, 20));
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.view(20, 24, 20).unwrap().context[SECTION].at, 20);
     }
 
     #[test]
@@ -2708,19 +3034,19 @@ mod tests {
             })
             .unwrap();
         assert_eq!(editor.preview().keys[0].end, 24);
-        editor
+        assert!(editor
             .edit(Edit::SetEvent {
                 at: 7,
                 lane: SECTION,
                 value: 3,
             })
-            .unwrap();
-        editor
+            .is_err());
+        assert!(editor
             .edit(Edit::SetTempoChange {
                 at: 7,
                 change: TempoChange::Addition { amount: 12 },
             })
-            .unwrap();
+            .is_err());
         assert!(editor
             .edit(Edit::SetEvent {
                 at: 7,
@@ -3051,7 +3377,7 @@ mod tests {
                 allow_removal: false,
             },
             Edit::SetEvent {
-                at: 18,
+                at: 16,
                 lane: SECTION,
                 value: 3,
             },
@@ -3073,7 +3399,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(editor.tracks[&FIRST_TRACK].notes[&19].end, 22);
-        assert_eq!(editor.events[SECTION][&19], 3);
+        assert_eq!(editor.events[SECTION][&16], 3);
         assert_eq!(editor.anchors[&19], anchor);
         editor.edit(Edit::Undo).unwrap();
         assert_eq!(editor.encode().unwrap(), original);
@@ -3415,6 +3741,16 @@ mod tests {
     fn downstream_tempo_labels_and_playback_follow_relative_changes() {
         let mut editor = Editor::default();
         for edit in [
+            Edit::InsertChord {
+                at: 16,
+                length: Some(16),
+                allow_removal: false,
+            },
+            Edit::InsertChord {
+                at: 32,
+                length: Some(16),
+                allow_removal: false,
+            },
             Edit::SetInitialTempo { value: 100 },
             Edit::SetTempoChange {
                 at: 16,

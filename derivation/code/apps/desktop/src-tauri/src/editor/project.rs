@@ -465,17 +465,13 @@ mod tests {
             Edit::OffsetChordTail { at: 0, delta: -1 },
             Edit::ChangeBass { at: 16, delta: 3 },
             Edit::SetEvent {
-                at: 7,
+                at: 16,
                 lane: SECTION,
                 value: 3,
             },
             Edit::SetTempoChange {
-                at: 7,
-                change: TempoChange::Addition { amount: 12 },
-            },
-            Edit::SetTempoChange {
                 at: 16,
-                change: TempoChange::Rate { percent: 75 },
+                change: TempoChange::Addition { amount: 12 },
             },
             Edit::InsertNote {
                 at: 14,
@@ -485,6 +481,20 @@ mod tests {
         ] {
             editor.edit(edit).unwrap();
         }
+        let end = editor.harmony_end();
+        editor
+            .edit(Edit::InsertChord {
+                at: end,
+                length: None,
+                allow_removal: false,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::SetTempoChange {
+                at: end,
+                change: TempoChange::Rate { percent: 75 },
+            })
+            .unwrap();
         let encoded = editor.encode().unwrap();
         let mut decoded = Editor::decode(&encoded).unwrap();
         assert_eq!(decoded.encode().unwrap(), encoded);
@@ -492,7 +502,10 @@ mod tests {
         decoded.edit(Edit::SetInitialKey { value: 2 }).unwrap();
         decoded.edit(Edit::SetInitialTempo { value: 120 }).unwrap();
         assert_eq!(decoded.view(0, 32, 16).unwrap().chords[1].resolved, "A/D♭");
-        assert_eq!(decoded.preview().tempos, vec![(0, 120), (7, 132), (16, 99)]);
+        assert_eq!(
+            decoded.preview().tempos,
+            vec![(0, 120), (16, 132), (end, 99)]
+        );
     }
 
     #[test]
@@ -508,13 +521,6 @@ mod tests {
     fn rejects_projects_with_notes_past_the_harmony_end() {
         let mut editor = Editor::default();
         editor
-            .edit(Edit::SetEvent {
-                at: 17,
-                lane: SECTION,
-                value: 0,
-            })
-            .unwrap();
-        editor
             .edit(Edit::InsertNote {
                 at: 14,
                 length: 2,
@@ -523,7 +529,11 @@ mod tests {
             .unwrap();
         let mut data: serde_json::Value =
             serde_json::from_slice(&editor.encode().unwrap()).unwrap();
-        data["tracks"][0]["notes"][0]["end"]["boundary"] = editor.anchors[&17].into();
+        let outline = data["outline"].as_array_mut().unwrap();
+        outline.last_mut().unwrap()["advance"] = 1.into();
+        let outside_id = editor.next_anchor;
+        outline.push(serde_json::json!({ "id": outside_id, "advance": 0 }));
+        data["tracks"][0]["notes"][0]["end"]["boundary"] = outside_id.into();
         let result = Editor::decode(&serde_json::to_vec(&data).unwrap());
         assert!(matches!(result, Err(message) if message == NOTE_OUTSIDE_OUTLINE));
     }

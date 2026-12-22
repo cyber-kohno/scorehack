@@ -57,6 +57,7 @@ canvas { display: block; width: 100%; height: 100%; }
   border-radius: 7px; box-shadow: 0 8px 22px #0a111b9c;
 }
 .popup .current { color: var(--accent); background: #294849; border-radius: 4px; }
+.popup .existing-event { color: #ffc683; }
 .popup span { padding: 4px 7px; }
 .cursor-palette {
   left: var(--cursor-left, 8px);
@@ -123,8 +124,8 @@ canvas { display: block; width: 100%; height: 100%; }
 .terminal-scope { color: var(--accent); white-space: nowrap; }
 .terminal-spacer { flex: 1; }
 .terminal-log { min-height: 0; max-height: 25vh; overflow: hidden; font: 12px/1.45 Consolas, monospace; }
-.terminal-entry { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 10px; min-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.entry-category { color: #7486a0; }
+.terminal-entry { display: grid; grid-template-columns: 16ch minmax(0, 1fr); gap: 10px; min-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.entry-category { color: #7486a0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .terminal-entry.command > span:last-child { color: #c6d4e7; }
 .terminal-entry.error > span:last-child { color: #ffc683; }
 .terminal-prompt { display: grid; gap: 4px; padding: 5px 0; }

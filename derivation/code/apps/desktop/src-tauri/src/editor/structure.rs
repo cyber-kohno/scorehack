@@ -154,6 +154,13 @@ impl Editor {
             self.validate_meter_position(at)?;
         }
         self.validate_chord_grid()?;
+        if self.events[SECTION]
+            .keys()
+            .chain(self.tempo_changes.keys())
+            .any(|at| !self.chords.contains_key(at))
+        {
+            return Err("Sections and tempo changes must start on a block.".into());
+        }
         if self.tempo_changes.contains_key(&0) || self.modulations.contains_key(&0) {
             return Err("This edit moves a relative change to the initial key or tempo. Remove or relocate that change first.".into());
         }
@@ -396,7 +403,13 @@ impl Editor {
             return Err("This edit exceeds the timeline.".into());
         }
         let mut chords = splice.relocate(&self.chords);
-        let sections = splice.relocate(&self.events[SECTION]);
+        let mut sections = splice.relocate(&self.events[SECTION]);
+        if let (Splice::Insert { at: 0, length }, Some(&initial)) =
+            (splice, self.events[SECTION].get(&0))
+        {
+            sections.remove(&length);
+            sections.insert(0, initial);
+        }
         let mut meters = splice.relocate(&self.events[METER]);
         // An explicit initial meter applies from the beginning even when inserting before bar 1.
         if let Some(&initial) = self.events[METER].get(&0) {
