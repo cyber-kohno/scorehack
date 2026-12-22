@@ -1,0 +1,544 @@
+use super::*;
+
+const VERSION: u32 = 4;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    version: u32,
+    initial_key: u16,
+    initial_tempo: u16,
+    outline: Vec<Boundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    melody: Option<Vec<NoteRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracks: Option<Vec<TrackRecord>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    track_order: Vec<TrackId>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    accompaniment_muted: bool,
+    #[serde(default = "default_volume")]
+    accompaniment_volume: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrackRecord {
+    info: TrackInfo,
+    notes: Vec<NoteRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boundary {
+    id: u32,
+    advance: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chord: Option<ChordRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    section: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meter: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modulation: Option<Modulation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tempo: Option<TempoChange>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    harmony_end: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChordRecord {
+    degree: Option<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset: Option<i8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tail_offset: Option<i8>,
+    bass: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    boundary: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    offset: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteRecord {
+    #[serde(default)]
+    id: Option<u32>,
+    start: Position,
+    end: Position,
+    pitch: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pron: Option<String>,
+}
+
+impl Editor {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut positions = self.outline_positions().into_iter().peekable();
+        let mut outline = Vec::with_capacity(positions.len());
+        while let Some(at) = positions.next() {
+            outline.push(Boundary {
+                id: self.anchors[&at],
+                advance: positions.peek().map_or(0, |&next| next - at),
+                chord: self.chords.get(&at).map(|slot| ChordRecord {
+                    degree: slot.degree.map(|d| (d.index, d.symbol.to_owned())),
+                    offset: None,
+                    tail_offset: (slot.tail_offset != 0).then_some(slot.tail_offset),
+                    bass: slot.bass,
+                }),
+                section: self.events[SECTION].get(&at).copied(),
+                meter: self.events[METER].get(&at).copied(),
+                modulation: self.modulations.get(&at).copied(),
+                tempo: self.tempo_changes.get(&at).copied(),
+                harmony_end: at == self.harmony_end(),
+            });
+        }
+        let position = |at| Position {
+            boundary: self.anchors[&at],
+            offset: 0,
+        };
+        let project = Project {
+            version: VERSION,
+            initial_key: self.initial_key,
+            initial_tempo: self.initial_tempo,
+            accompaniment_muted: self.accompaniment_muted,
+            accompaniment_volume: self.accompaniment_volume,
+            outline,
+            melody: None,
+            tracks: Some(
+                self.track_order
+                    .iter()
+                    .filter_map(|id| self.tracks.get(id))
+                    .map(|track| TrackRecord {
+                        info: track.info.clone(),
+                        notes: track
+                            .notes
+                            .values()
+                            .map(|note| NoteRecord {
+                                id: Some(note.id),
+                                start: position(note.start),
+                                end: position(note.end),
+                                pitch: note.pitch,
+                                pron: note.pron.clone(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            ),
+            track_order: self.track_order.clone(),
+        };
+        serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let project: Project =
+            serde_json::from_slice(bytes).map_err(|error| format!("Invalid project: {error}"))?;
+        let legacy = project.version < VERSION;
+        let requested_track_order = project.track_order;
+        let version = project.version;
+        let tracks = match (version, project.tracks, project.melody) {
+            (3 | VERSION, Some(tracks), None) => tracks,
+            (2, None, Some(notes)) => vec![TrackRecord {
+                info: Track::initial().info,
+                notes,
+            }],
+            _ => return Err("Unsupported project version or invalid track data.".into()),
+        };
+        if project.initial_key >= 24 {
+            return Err("Invalid initial key.".into());
+        }
+        timeline::checked_bpm(i32::from(project.initial_tempo))?;
+        tracks::validate_volume(project.accompaniment_volume)?;
+        let mut editor = Self {
+            initial_key: project.initial_key,
+            initial_tempo: project.initial_tempo,
+            accompaniment_muted: project.accompaniment_muted,
+            accompaniment_volume: project.accompaniment_volume,
+            ..Self::default()
+        };
+        editor.chords.clear();
+        editor.anchors.clear();
+        let mut locations = BTreeMap::new();
+        let mut at: u32 = 0;
+        let mut harmony_end = None;
+        let count = project.outline.len();
+        for (index, boundary) in project.outline.into_iter().enumerate() {
+            if (index + 1 == count) != (boundary.advance == 0)
+                || boundary.id > u32::MAX / 2
+                || locations
+                    .insert(boundary.id, (at, boundary.advance))
+                    .is_some()
+            {
+                return Err("Invalid outline boundary.".into());
+            }
+            editor.anchors.insert(at, boundary.id);
+            editor.next_anchor = editor.next_anchor.max(boundary.id + 1);
+            let mut event = boundary.chord.is_some();
+            if let Some(record) = boundary.chord {
+                let degree = if let Some((index, symbol)) = record.degree {
+                    let symbol = GROUPS
+                        .iter()
+                        .flat_map(|group| group.iter().copied())
+                        .find(|candidate| *candidate == symbol)
+                        .ok_or("Invalid chord symbol.")?;
+                    if index >= SCALE.len() {
+                        return Err("Invalid chord degree.".into());
+                    }
+                    Some(Degree { index, symbol })
+                } else {
+                    None
+                };
+                let tail_offset = record.tail_offset.unwrap_or(0);
+                let limit = -CHORD_TAIL_LIMIT..=CHORD_TAIL_LIMIT;
+                if record.bass.is_some_and(|bass| bass >= 7)
+                    || !limit.contains(&tail_offset)
+                    || record.offset.is_some_and(|offset| !limit.contains(&offset))
+                {
+                    return Err("Invalid chord data.".into());
+                }
+                if let Some(offset) = record.offset.filter(|&offset| offset != 0) {
+                    let mut previous = editor
+                        .chords
+                        .last_entry()
+                        .ok_or("The first chord must sound at the start of the outline.")?;
+                    previous.get_mut().tail_offset = offset;
+                }
+                editor.chords.insert(
+                    at,
+                    Slot {
+                        degree,
+                        tail_offset,
+                        bass: record.bass,
+                        tail: 0,
+                    },
+                );
+            }
+            for (lane, value) in [(SECTION, boundary.section), (METER, boundary.meter)] {
+                if let Some(value) = value {
+                    if !timeline::valid(lane, value) {
+                        return Err("Invalid section or meter.".into());
+                    }
+                    editor.events[lane].insert(at, value);
+                    event = true;
+                }
+            }
+            if let Some(change) = boundary.modulation {
+                if !change.valid() || !editor.chords.contains_key(&at) {
+                    return Err("A modulation requires a chord boundary.".into());
+                }
+                editor.modulations.insert(at, change);
+                event = true;
+            }
+            if let Some(change) = boundary.tempo {
+                editor.tempo_changes.insert(at, change);
+                event = true;
+            }
+            if boundary.harmony_end && harmony_end.replace(at).is_some() {
+                return Err("Multiple harmony end boundaries.".into());
+            }
+            if at == LIMIT && event {
+                return Err("An outline element exceeds the timeline.".into());
+            }
+            at = at
+                .checked_add(boundary.advance)
+                .filter(|&next| next <= LIMIT)
+                .ok_or("Outline exceeds the timeline.")?;
+        }
+        let end = harmony_end.ok_or("Missing harmony end boundary.")?;
+        if !editor.chords.contains_key(&0) {
+            return Err("The first chord must start at zero.".into());
+        }
+        let mut last = editor.chords.last_entry().expect("initial chord");
+        last.get_mut().tail = end
+            .checked_sub(*last.key())
+            .filter(|&length| length > 0)
+            .ok_or("Invalid harmony end boundary.")?;
+        last.get_mut().tail_offset = 0;
+
+        let resolve = |position: Position| {
+            let (start, advance) = locations
+                .get(&position.boundary)
+                .copied()
+                .ok_or("Unknown note boundary.")?;
+            if position.offset > 0 && position.offset >= advance {
+                return Err("Invalid note offset.");
+            }
+            Ok(start + position.offset)
+        };
+        editor.tracks.clear();
+        editor.track_order.clear();
+        let mut note_ids = std::collections::BTreeSet::new();
+        let mut serialized_track_order = Vec::with_capacity(tracks.len());
+        for TrackRecord { info, notes } in tracks {
+            tracks::validate_volume(info.volume)?;
+            editor.validate_track_name(&info.name, None)?;
+            if info.id == 0 || info.id == TrackId::MAX || editor.tracks.contains_key(&info.id) {
+                return Err("Invalid track ID.".into());
+            }
+            if let Some(instrument) = &info.instrument {
+                instrument.validate()?;
+            }
+            let track_id = info.id;
+            let mut track = Track::empty(info);
+            for note in notes {
+                let id = if legacy {
+                    editor.next_note
+                } else {
+                    note.id.ok_or("Missing note ID.")?
+                };
+                if id == 0 || id == u32::MAX || !note_ids.insert(id) {
+                    return Err("Invalid or duplicate note ID.".into());
+                }
+                editor.next_note = editor.next_note.max(id + 1);
+                let start = resolve(note.start)?;
+                let end = resolve(note.end)?;
+                let pron = note
+                    .pron
+                    .as_deref()
+                    .map(super::pronunciation::validate)
+                    .transpose()?;
+                if end <= start
+                    || note.pitch > 127
+                    || track
+                        .notes
+                        .insert(
+                            start,
+                            Note {
+                                id,
+                                start,
+                                end,
+                                pitch: note.pitch,
+                                pron,
+                            },
+                        )
+                        .is_some()
+                {
+                    return Err("Invalid melody notes.".into());
+                }
+            }
+            let mut end = 0;
+            for note in track.notes.values() {
+                if note.start < end {
+                    return Err("Melody notes overlap.".into());
+                }
+                end = note.end;
+            }
+            editor.tracks.insert(track_id, track);
+            serialized_track_order.push(track_id);
+        }
+        if requested_track_order.is_empty() {
+            editor.track_order = serialized_track_order;
+        } else {
+            let order_is_valid = requested_track_order.len() == editor.tracks.len()
+                && requested_track_order
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == editor.tracks.len()
+                && requested_track_order
+                    .iter()
+                    .all(|id| editor.tracks.contains_key(id));
+            if !order_is_valid {
+                return Err("Invalid track order.".into());
+            }
+            editor.track_order = requested_track_order;
+        }
+        editor.next_track = editor
+            .tracks
+            .last_key_value()
+            .ok_or("The project has no editable track.")?
+            .0
+            + 1;
+        for at in editor.outline_positions() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = editor.anchors.entry(at) {
+                entry.insert(editor.next_anchor);
+                editor.next_anchor += 1;
+            }
+        }
+        editor.validate_structure()?;
+        Ok(editor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_round_trip_preserves_relative_events_and_performance() {
+        let mut editor = Editor::default();
+        for edit in [
+            Edit::SetDegree {
+                at: 0,
+                index: 3,
+                seventh: true,
+            },
+            Edit::InsertChord {
+                at: 16,
+                length: None,
+                allow_removal: false,
+            },
+            Edit::SetEvent {
+                at: 16,
+                lane: METER,
+                value: 3,
+            },
+            Edit::SetModulation {
+                at: 16,
+                modulation: Modulation::Fifths { amount: 1 },
+            },
+            Edit::SetDegree {
+                at: 16,
+                index: 0,
+                seventh: false,
+            },
+            Edit::OffsetChordTail { at: 0, delta: -1 },
+            Edit::ChangeBass { at: 16, delta: 3 },
+            Edit::SetEvent {
+                at: 7,
+                lane: SECTION,
+                value: 3,
+            },
+            Edit::SetTempoChange {
+                at: 7,
+                change: TempoChange::Addition { amount: 12 },
+            },
+            Edit::SetTempoChange {
+                at: 16,
+                change: TempoChange::Rate { percent: 75 },
+            },
+            Edit::InsertNote {
+                at: 14,
+                length: 4,
+                pitch: 64,
+            },
+        ] {
+            editor.edit(edit).unwrap();
+        }
+        let encoded = editor.encode().unwrap();
+        let mut decoded = Editor::decode(&encoded).unwrap();
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        assert!(decoded.undo.is_empty());
+        decoded.edit(Edit::SetInitialKey { value: 2 }).unwrap();
+        decoded.edit(Edit::SetInitialTempo { value: 120 }).unwrap();
+        assert_eq!(decoded.view(0, 32, 16).unwrap().chords[1].resolved, "A/D♭");
+        assert_eq!(decoded.preview().tempos, vec![(0, 120), (7, 132), (16, 99)]);
+    }
+
+    #[test]
+    fn rejects_damaged_project_before_it_can_replace_editor() {
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&Editor::default().encode().unwrap()).unwrap();
+        data["outline"][0]["modulation"] = serde_json::json!({"method": "parallel"});
+        assert!(Editor::decode(&serde_json::to_vec(&data).unwrap()).is_err());
+        assert!(Editor::decode(b"not a project").is_err());
+    }
+
+    #[test]
+    fn rejects_projects_with_notes_past_the_harmony_end() {
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::SetEvent {
+                at: 17,
+                lane: SECTION,
+                value: 0,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::InsertNote {
+                at: 14,
+                length: 2,
+                pitch: 65,
+            })
+            .unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&editor.encode().unwrap()).unwrap();
+        data["tracks"][0]["notes"][0]["end"]["boundary"] = editor.anchors[&17].into();
+        let result = Editor::decode(&serde_json::to_vec(&data).unwrap());
+        assert!(matches!(result, Err(message) if message == NOTE_OUTSIDE_OUTLINE));
+    }
+
+    #[test]
+    fn loading_a_project_clears_the_old_final_tail_offset() {
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&Editor::default().encode().unwrap()).unwrap();
+        data["outline"][0]["chord"]["tail_offset"] = 2.into();
+        let editor = Editor::decode(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(editor.slot(0).unwrap().tail_offset, 0);
+        assert_eq!(editor.view(0, 24, 0).unwrap().outline_end, 16);
+    }
+
+    #[test]
+    fn reads_version_three_tracks_without_note_ids() {
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::InsertNote {
+                at: 4,
+                length: 2,
+                pitch: 62,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::AddMidiTrack {
+                name: "lead".into(),
+                method: MidiMethod::Vocal,
+                instrument: None,
+            })
+            .unwrap();
+        editor
+            .edit_on_track(
+                Edit::InsertNote {
+                    at: 4,
+                    length: 2,
+                    pitch: 65,
+                },
+                FIRST_TRACK + 1,
+            )
+            .unwrap();
+        let version_four = editor.encode().unwrap();
+        let mut data: serde_json::Value = serde_json::from_slice(&version_four).unwrap();
+        data["version"] = 3.into();
+        for track in data["tracks"].as_array_mut().unwrap() {
+            track["notes"][0].as_object_mut().unwrap().remove("id");
+        }
+        let migrated = Editor::decode(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(migrated.encode().unwrap(), version_four);
+    }
+
+    #[test]
+    fn reads_version_two_melody_into_default_track() {
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::InsertNote {
+                at: 4,
+                length: 2,
+                pitch: 62,
+            })
+            .unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&editor.encode().unwrap()).unwrap();
+        data["version"] = 2.into();
+        let mut tracks = data.as_object_mut().unwrap().remove("tracks").unwrap();
+        tracks[0]["notes"][0].as_object_mut().unwrap().remove("id");
+        data["melody"] = tracks[0]["notes"].take();
+        let migrated = Editor::decode(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(migrated.tracks[&FIRST_TRACK].info.name, "Melody");
+        assert_eq!(migrated.preview().tracks[0].notes[0].pitch, 62);
+        assert_eq!(migrated.encode().unwrap(), editor.encode().unwrap());
+    }
+}

@@ -1,0 +1,25 @@
+{
+  "productName": "Derivation",
+  "version": "0.1.0",
+  "identifier": "com.scorehack.derivation",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "pnpm build",
+    "devUrl": "http://localhost:1437",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Derivation",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 690
+      }
+    ]
+  },
+  "bundle": {
+    "active": false
+  }
+}
