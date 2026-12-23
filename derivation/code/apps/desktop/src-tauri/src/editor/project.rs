@@ -1,6 +1,6 @@
 use super::*;
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +9,8 @@ struct Project {
     initial_key: u16,
     initial_tempo: u16,
     outline: Vec<Boundary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    section_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     melody: Option<Vec<NoteRecord>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +122,7 @@ impl Editor {
         };
         let project = Project {
             version: VERSION,
+            section_names: self.section_names.clone(),
             initial_key: self.initial_key,
             initial_tempo: self.initial_tempo,
             accompaniment_muted: self.accompaniment_muted,
@@ -158,7 +161,7 @@ impl Editor {
         let requested_track_order = project.track_order;
         let version = project.version;
         let tracks = match (version, project.tracks, project.melody) {
-            (3 | 4 | VERSION, Some(tracks), None) => tracks,
+            (3 | 4 | 5 | VERSION, Some(tracks), None) => tracks,
             (2, None, Some(notes)) => vec![TrackRecord {
                 info: Track::initial().info,
                 notes,
@@ -177,6 +180,21 @@ impl Editor {
             accompaniment_volume: project.accompaniment_volume,
             ..Self::default()
         };
+        if !project.section_names.is_empty() {
+            let names = project.section_names;
+            if names.len() > usize::from(u16::MAX) + 1
+                || names.len() < timeline::SECTIONS.len()
+                || !names.iter().all(|name| Self::valid_section_name(name))
+                || !names
+                    .iter()
+                    .take(timeline::SECTIONS.len())
+                    .map(String::as_str)
+                    .eq(timeline::SECTIONS)
+            {
+                return Err("Invalid section names.".into());
+            }
+            editor.section_names = names;
+        }
         editor.chords.clear();
         editor.anchors.clear();
         let mut locations = BTreeMap::new();
@@ -240,7 +258,9 @@ impl Editor {
             }
             for (lane, value) in [(SECTION, boundary.section), (METER, boundary.meter)] {
                 if let Some(value) = value {
-                    if !timeline::valid(lane, value) {
+                    if (lane == SECTION && usize::from(value) >= editor.section_names.len())
+                        || (lane != SECTION && !timeline::valid(lane, value))
+                    {
                         return Err("Invalid section or meter.".into());
                     }
                     editor.events[lane].insert(at, value);
@@ -412,6 +432,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_section_names_survive_moves_history_and_project_round_trip() {
+        let mut editor = Editor::default();
+        for at in [16, 32] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: Some(16),
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        editor
+            .edit(Edit::SetEvent {
+                at: 16,
+                lane: SECTION,
+                value: 1,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::SetSectionName {
+                at: 16,
+                name: "Verse B 2".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            editor.view(0, 32, 16).unwrap().context[SECTION].label,
+            "Verse B 2"
+        );
+        assert!(editor
+            .edit(Edit::SetSectionName {
+                at: 16,
+                name: "歌".into()
+            })
+            .is_err());
+        editor
+            .edit(Edit::MoveEvent {
+                at: 16,
+                lane: SECTION,
+                to: 32,
+            })
+            .unwrap();
+        let bytes = editor.encode().unwrap();
+        let restored = Editor::decode(&bytes).unwrap();
+        assert_eq!(
+            restored.view(0, 40, 32).unwrap().context[SECTION].label,
+            "Verse B 2"
+        );
+        editor.edit(Edit::Undo).unwrap();
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(
+            editor.view(0, 32, 16).unwrap().context[SECTION].label,
+            "Verse"
+        );
+        editor.edit(Edit::Redo).unwrap();
+        editor
+            .edit(Edit::InsertChord {
+                at: 16,
+                length: Some(16),
+                allow_removal: false,
+            })
+            .unwrap();
+        assert_eq!(
+            editor.view(0, 48, 32).unwrap().context[SECTION].label,
+            "Verse B 2"
+        );
+    }
+
+    #[test]
     fn version_four_minor_degrees_keep_their_pitch_when_loaded() {
         let mut editor = Editor::default();
         editor.edit(Edit::SetInitialKey { value: 12 }).unwrap();
@@ -463,7 +551,10 @@ mod tests {
                 seventh: false,
             },
             Edit::OffsetChordTail { at: 0, delta: -1 },
-            Edit::ChangeBass { at: 16, delta: 3 },
+            Edit::SetBass {
+                at: 16,
+                index: Some(2),
+            },
             Edit::SetEvent {
                 at: 16,
                 lane: SECTION,

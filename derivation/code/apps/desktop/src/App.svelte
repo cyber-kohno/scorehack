@@ -4,6 +4,7 @@
   import ChoiceDialog from './ChoiceDialog.svelte'
   import { moveDialogSelection, openDialog, type Dialog, type DialogChoice } from './dialog'
   import { play, prepareParts, previewParts, type Preview } from './preview'
+  import { extentDirection, followExtent, type ScrollDirection, type TimeExtent } from './scroll'
   import { accompanimentSoundfonts, loadedSoundfont, loadSoundfont, previewSoundfont, resumeAudio, type SoundfontInstrument } from './soundfonts'
   import { canInsertMelodyNote, cursorFitsOutline, gridStart, isChordPitch, lastCursorStart, nextPitchInChord, nextPitchInScale, noteInStep, pronunciationToKana, stepCursor, unitForCursorAt, unitForNote, unitTicks, type InputUnit, type MelodyHold, type VocalNote } from './melody'
   import { activeTokenRange, commandCandidates, inputPart, parseCommand, trackCommandDefinitions, type FileResult, type GlobalCommand, type TerminalEntry, type TerminalPrompt, type TerminalScope, type TrackCommand } from './terminal'
@@ -15,6 +16,7 @@
     pitch_classes: number; borrowed: boolean
     root_pitch_class: number | null
     bass: number | null; label: string; resolved: string; related: (string | null)[]
+    bass_choices: { index: number; label: string; pitch_name: string; is_root: boolean }[]
   }
   type Modulation =
     | { method: 'fifths' | 'semitones'; amount: number }
@@ -31,8 +33,12 @@
     meter_move_target: number | null
     chord_start: number; previous_chord: number | null; next_chord: number | null; chord_end: number
     previous_section: number | null; next_section: number | null
+    block_jumps: {
+      previous_section: number; next_section: number; previous_event: number; next_event: number
+    }
     outline_end: number; outline_end_meter: [number, number]
     chords: Chord[]; notes: NoteView[]; events: TimelineEvent[]; context: TimelineEvent[]
+    key_regions: [number, number][]
     edited_note: VocalNote | null; note_previous: VocalNote | null; note_here: VocalNote | null; note_next: VocalNote | null
     note_end_meter: number | null
     tracks: Track[]; track_id: number
@@ -45,6 +51,7 @@
   type NoteRange = { anchor: NoteEdge; active: NoteEdge }
   type Edit = ({ kind: string } & Record<string, number | boolean | string | null | Modulation | TempoChange | NoteEdge | NoteRef>) | TrackCommand
   type LyricInput = { at: number; id: number; value: string; cursor: number }
+  type SectionInput = { at: number; value: string; cursor: number; selectAll: boolean }
   let view = $state.raw<View>()
   let mode = $state<'Block' | 'Section' | 'Melody' | 'Tracks'>('Block')
   let lastOutlineMode = $state<'Block' | 'Section'>('Block')
@@ -56,6 +63,7 @@
   let menu = $state(false)
   let dialog = $state<Dialog>()
   let eventEditor = $state<EventEditor>()
+  let bassMenu = $state<{ at: number; selected: number; remove: boolean }>()
   let eventPopupPosition = $state({ left: 60, top: 114 })
   let editingTrack = $state(1)
   let highlightedTrack = $state(1)
@@ -78,6 +86,7 @@
   let focusedNoteId = $state<number>()
   let noteRange = $state<NoteRange>()
   let lyricInput = $state<LyricInput>()
+  let sectionInput = $state<SectionInput>()
   let status = $state('Opening editor…')
   let terminal = $state(true)
   let terminalWait = $state<string | undefined>('Initializing application…')
@@ -111,6 +120,9 @@
   let canvas: HTMLCanvasElement
   let chordPalette = $state<HTMLDivElement>()
   let lyricEditor = $state<HTMLDivElement>()
+  let sectionEditor = $state<HTMLDivElement>()
+  let sectionTextRow = $state<HTMLDivElement>()
+  let sectionCaret = $state<HTMLElement>()
   let frame = 0
   let drawWidth = 0
   let drawHeight = 0
@@ -119,12 +131,14 @@
   let cameraY = 0
   let targetX = 0
   let targetY = 0
+  let previousFollow: { kind: string; extent: TimeExtent; direction: ScrollDirection } | undefined
   let playingAt: number | undefined
   const previewActive = $derived(playing || playingAt !== undefined)
   let stop: (() => void) | undefined
   let playGeneration = 0
   let queue = Promise.resolve()
   let coverage = { from: -1, through: -1 }
+  let followReading = false
   let contextAt = -1
   const unit = 23
   const row = 22
@@ -134,7 +148,6 @@
   const header = 108
   const gutter = 49
   const pitchNames = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B']
-  const black = new Set([1, 3, 6, 8, 10])
   const majorScale = [0, 2, 4, 5, 7, 9, 11]
   const minorScale = [0, 2, 3, 5, 7, 8, 10]
   const eventNames = ['Section', 'Key', 'Tempo', 'Meter']
@@ -147,7 +160,7 @@
   const colors = {
     sheet: '#111722', ruler: '#1a2332', line: '#253247', measure: '#43536c',
     label: '#9aacc6', text: '#edf4ff', mint: '#7ce3c6', amber: '#ffc683',
-    darkKey: '#151e2d', lightKey: '#192434', chord: '#243953', active: '#315b59', outOfScale: '#d7b947', borrowedChord: '#ffe35a', preview: '#45a8ff',
+    scaleOutside: '#151e2d', scaleInside: '#192434', scaleTonic: '#292735', chord: '#243953', active: '#315b59', outOfScale: '#d7b947', borrowedChord: '#ffe35a', preview: '#45a8ff',
     cursorAvailable: '#a6e568', cursorBlocked: '#ff6666', chromaticChordTone: '#e9a1e3',
     dimmedNote: { inScale: '#58a290', chromaticChordTone: '#a473a4', outOfScale: '#988437' },
   }
@@ -218,7 +231,8 @@
   function openEventEditor(kind: number) {
     eventPopupPosition = { left: 8, top: 114 }
     const current = view?.events.find(item => item.at === tick && item.kind === kind)
-    const value = current?.value ?? view?.context[kind].value ?? 0
+    const rawValue = current?.value ?? view?.context[kind].value ?? 0
+    const value = kind === 0 && rawValue >= sections.length ? sections.length - 1 : rawValue
     const modulation = kind === 1 && tick > 0
       ? current?.modulation ?? { method: 'fifths', amount: 0 } as const
       : undefined
@@ -228,16 +242,79 @@
     eventEditor = {kind, value, modulation, tempoChange}
   }
 
+  function openBassMenu() {
+    if (!chord || chord.root_pitch_class === null) {
+      status = 'Set a chord before choosing its bass'
+      return
+    }
+    const first = chord.bass_choices.find(choice => !choice.is_root)
+    if (!first) return
+    bassMenu = { at: chord.start, selected: chord.bass ?? first.index, remove: false }
+  }
+
+  async function handleBassMenu(key: string) {
+    if (!bassMenu) return
+    const current = bassMenu
+    const block = view?.chords.find(item => item.start === current.at)
+    if (!block) { bassMenu = undefined; return }
+    if (key === 'Escape' || key === 'b') {
+      bassMenu = undefined
+    } else if (key === 'Delete') {
+      if (block.bass !== null) current.remove = true
+    } else if (key === 'Enter') {
+      const choice = block.bass_choices.find(item => item.index === current.selected)
+      if (!current.remove && (!choice || choice.is_root)) return
+      try {
+        await read({ kind: 'setBass', at: current.at, index: current.remove ? null : current.selected })
+        bassMenu = undefined
+        status = current.remove ? 'Bass removed' : 'Bass updated'
+      } catch (error) {
+        status = String(error)
+        notify(String(error))
+      }
+    } else if (key === 'ArrowUp' || key === 'ArrowDown') {
+      const choices = block.bass_choices.filter(item => !item.is_root)
+      const index = choices.findIndex(item => item.index === current.selected)
+      const step = key === 'ArrowUp' ? -1 : 1
+      current.selected = choices[(Math.max(0, index) + step + choices.length) % choices.length].index
+      current.remove = false
+    } else if (/^[1-7]$/.test(key)) {
+      const choice = block.bass_choices.find(item => item.index === Number(key) - 1)
+      if (choice && !choice.is_root) { current.selected = choice.index; current.remove = false }
+    }
+  }
+
   function tempoLabel(change: TempoChange) {
     return change.method === 'rate' ? `${change.percent}%` : `${change.amount >= 0 ? '+' : ''}${change.amount} BPM`
   }
 
   function follow() {
-    const position = playingAt ?? tick
-    const x = position * unit
-    const width = Math.max(100, drawWidth - gutter)
-    if (x < targetX + unit || x > targetX + width - 3 * unit) {
-      targetX = Math.max(0, x - width * 0.35)
+    const width = drawWidth - gutter
+    if (width > 0) {
+      let kind = 'cursor'
+      let start = tick
+      let end = tick
+      if (playingAt !== undefined) {
+        kind = 'playback'
+        start = end = playingAt
+      } else if (mode === 'Block') {
+        const block = view?.chords.find(item => item.start === tick)
+        kind = 'block'
+        if (block) {
+          start = block.sounding
+          end = block.sounding_end
+        }
+      } else if (mode === 'Melody') {
+        const selected = focusedNoteId === undefined ? undefined : view?.notes.find(item => item.id === focusedNoteId)
+        kind = selected ? 'note' : 'input'
+        start = selected?.start ?? tick
+        end = selected?.end ?? tick + inputLength
+      }
+      const extent = { start: start * unit, end: end * unit }
+      const direction = previousFollow?.kind === kind
+        ? extentDirection(previousFollow.extent, extent, previousFollow.direction) : 1
+      targetX = followExtent(targetX, extent, width, 2 * unit, direction)
+      previousFollow = { kind, extent, direction }
     }
     const focusedPitch = mode === 'Melody' && focusedNoteId !== undefined
       ? view?.notes.find(item => item.id === focusedNoteId)?.pitch
@@ -260,9 +337,10 @@
     const right = Math.max(cameraX, targetX)
     const from = Math.max(0, Math.floor(left / unit) - 16)
     const through = Math.max(from + 32, Math.ceil((right + drawWidth) / unit) + 20)
+    const targetTick = Math.floor(targetX / unit)
     const window = through - from <= 512
       ? { from, through }
-      : { from: Math.max(0, Math.floor(playingAt ?? tick) - 16), through: Math.min(Math.floor(playingAt ?? tick) + 256, timelineEnd + 256) }
+      : { from: Math.max(0, targetTick - 16), through: Math.min(targetTick + 256, timelineEnd + 256) }
     if (!edit && !keepMelodyCursorPosition && !cursorNeedsClamp() && contextAt === tick && coverage.from <= window.from + 8 && coverage.through >= window.through - 8 && view?.track_id === viewedTrack) return
     const next = await invoke<View>('viewport', { ...window, cursor: requestCursor, trackId: viewedTrack, edit })
     view = next
@@ -299,6 +377,13 @@
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     follow()
+    const targetFrom = Math.max(0, Math.floor(targetX / unit))
+    const targetThrough = Math.min(timelineEnd + 256, Math.ceil((targetX + drawWidth - gutter) / unit))
+    if (view && playingAt === undefined && !followReading &&
+        (targetFrom < coverage.from || targetThrough > coverage.through)) {
+      followReading = true
+      enqueue(async () => { try { await read() } finally { followReading = false } })
+    }
     // Retarget from the current position on each frame, including during key repeat.
     const advance = (current: number, target: number) =>
       Math.abs(target - current) < 0.35 ? target : current + (target - current) * 0.13
@@ -346,23 +431,33 @@
     ctx.clip()
     const high = Math.min(127, 127 - Math.floor(cameraY / row))
     const low = Math.max(0, high - Math.ceil(drawHeight / row))
-    const activeKey = view?.context[1].value ?? 0
-    const keyRoot = activeKey % 12
-    const scaleNotes = activeKey < 12 ? majorScale : minorScale
     const pitchGuide = mode === 'Melody' && !previewActive && melodyHolds.has('c')
     const chordGuide = pitchGuide && shiftHeld && view ? soundingChordAt(view, tick) : undefined
     const guideLeft = chordGuide ? Math.max(gutter, x(chordGuide.sounding)) : gutter
     const guideRight = chordGuide ? Math.min(gridRight, x(chordGuide.sounding_end)) : gutter
+    const keyRegions = (view?.key_regions ?? [[0, 0]]).map(([at, key], index, regions) => ({
+      at, key,
+      left: Math.max(gutter, x(at)),
+      right: Math.min(gridRight, index + 1 < regions.length ? x(regions[index + 1][0]) : gridRight),
+    })).filter(region => region.right > region.left)
     for (let p = high; p >= low; p--) {
-      rect(gutter, y(p), gridRight - gutter, row - 1, black.has(p % 12) ? colors.darkKey : colors.lightKey)
-      const inScale = scaleNotes.includes((p - keyRoot + 12) % 12)
-      if (chordGuide && guideRight > guideLeft && isChordPitch(p, chordGuide.pitch_classes)) {
-        const shade = p % 12 === chordGuide.root_pitch_class ? 'rgba(220, 234, 255, 0.28)'
-          : inScale ? 'rgba(224, 255, 233, 0.20)' : 'rgba(233, 161, 227, 0.23)'
-        rect(guideLeft, y(p), guideRight - guideLeft, row - 1, shade)
-      } else if (pitchGuide && !shiftHeld && inScale) {
-        rect(gutter, y(p), gridRight - gutter, row - 1, (p - keyRoot + 12) % 12 === 0
-          ? 'rgba(124, 227, 198, 0.15)' : 'rgba(124, 227, 198, 0.07)')
+      for (const region of keyRegions) {
+        const degree = (p - region.key % 12 + 12) % 12
+        const inScale = (region.key < 12 ? majorScale : minorScale).includes(degree)
+        rect(region.left, y(p), region.right - region.left, row - 1,
+          degree === 0 ? colors.scaleTonic : inScale ? colors.scaleInside : colors.scaleOutside)
+        if (chordGuide && isChordPitch(p, chordGuide.pitch_classes)) {
+          const left = Math.max(region.left, guideLeft)
+          const right = Math.min(region.right, guideRight)
+          if (right > left) {
+            const shade = p % 12 === chordGuide.root_pitch_class ? 'rgba(220, 234, 255, 0.28)'
+              : inScale ? 'rgba(224, 255, 233, 0.20)' : 'rgba(233, 161, 227, 0.23)'
+            rect(left, y(p), right - left, row - 1, shade)
+          }
+        } else if (pitchGuide && !shiftHeld && inScale && region.at === view?.context[1].at) {
+          rect(region.left, y(p), region.right - region.left, row - 1, degree === 0
+            ? 'rgba(124, 227, 198, 0.15)' : 'rgba(124, 227, 198, 0.07)')
+        }
       }
       rect(0, y(p), gutter - 1, row - 1, colors.ruler)
       text(pitchNames[p % 12] + (Math.floor(p / 12) - 1), 9, y(p) + 15, 11, colors.label)
@@ -490,6 +585,16 @@
         const top = Math.max(header + 6, Math.min(y(selected.pitch) + row + 6, drawHeight - 78))
         lyricEditor.style.left = `${left}px`
         lyricEditor.style.top = `${top}px`
+      }
+    }
+    if (sectionInput && sectionEditor) {
+      sectionEditor.style.left = `${Math.max(8, Math.min(x(sectionInput.at), drawWidth - 236))}px`
+      sectionEditor.style.top = `${Math.max(8, Math.min(25, drawHeight - 78))}px`
+      if (sectionTextRow && sectionCaret) {
+        const rowBounds = sectionTextRow.getBoundingClientRect()
+        const caretBounds = sectionCaret.getBoundingClientRect()
+        if (caretBounds.right > rowBounds.right - 6) sectionTextRow.scrollLeft += caretBounds.right - rowBounds.right + 6
+        else if (caretBounds.left < rowBounds.left + 6) sectionTextRow.scrollLeft -= rowBounds.left + 6 - caretBounds.left
       }
     }
     if (mode === 'Melody' && !previewActive && focusedNoteId === undefined && view && cursorFitsOutline(tick, inputUnit, meterAt(tick), gridEnd)) {
@@ -1060,6 +1165,54 @@
     }
   }
 
+  function openSectionInput() {
+    const section = view?.context[0]
+    if (!section) return
+    sectionInput = { at: section.at, value: section.label, cursor: section.label.length, selectAll: false }
+  }
+
+  async function handleSectionInput(key: string, control: boolean) {
+    if (!sectionInput) return
+    const input = sectionInput
+    if (control && key.toLowerCase() === 'a') {
+      input.selectAll = true
+    } else if (control) {
+      return
+    } else if (key === 'Escape') {
+      sectionInput = undefined
+    } else if (key === 'Enter') {
+      const name = input.value.trim()
+      if (!name) { status = 'Enter a section name'; return }
+      try {
+        await read({ kind: 'setSectionName', at: input.at, name })
+        sectionInput = undefined
+        status = 'Section name updated'
+      } catch (error) {
+        status = String(error)
+        notify(String(error))
+      }
+    } else if (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'Home' || key === 'End') {
+      if (key === 'Home' || (input.selectAll && key === 'ArrowLeft')) input.cursor = 0
+      else if (key === 'End' || (input.selectAll && key === 'ArrowRight')) input.cursor = input.value.length
+      else input.cursor = Math.max(0, Math.min(input.value.length, input.cursor + (key === 'ArrowLeft' ? -1 : 1)))
+      input.selectAll = false
+    } else if (key === 'Backspace' || key === 'Delete') {
+      if (input.selectAll) { input.value = ''; input.cursor = 0 }
+      else if (key === 'Backspace' && input.cursor > 0) {
+        input.value = input.value.slice(0, input.cursor - 1) + input.value.slice(input.cursor)
+        input.cursor--
+      } else if (key === 'Delete') {
+        input.value = input.value.slice(0, input.cursor) + input.value.slice(input.cursor + 1)
+      }
+      input.selectAll = false
+    } else if (key.length === 1 && key >= ' ' && key <= '~') {
+      if (input.selectAll) { input.value = ''; input.cursor = 0 }
+      input.value = input.value.slice(0, input.cursor) + key + input.value.slice(input.cursor)
+      input.cursor++
+      input.selectAll = false
+    }
+  }
+
   async function handleMelody(
     key: string, digit: number, shift: boolean, hold: MelodyHold | undefined,
   ) {
@@ -1328,13 +1481,20 @@
         setMode('Melody')
       }
     } else if (mode === 'Block') {
-      if (hold === 'f' && (left || right)) {
+      if (key === 'b') {
+        openBassMenu()
+      } else if (melodyHold === 'e' && (left || right) && view) {
+        const jumps = view.block_jumps
+        tick = shift
+          ? left ? jumps.previous_event : jumps.next_event
+          : left ? jumps.previous_section : jumps.next_section
+      } else if (hold === 'f' && (left || right)) {
         edit = { kind: 'resizeChord', at: tick, delta: direction }
       } else if (hold === 'f' && (up || down)) {
         edit = { kind: 'changeRoot', at: tick, direction }
-      } else if (hold === 'g' && (left || right || up || down)) {
-        if ((left || right) && view?.next_chord == null) return
-        edit = { kind: left || right ? 'offsetChordTail' : 'changeBass', at: tick, delta: direction }
+      } else if (hold === 'g' && (left || right)) {
+        if (view?.next_chord == null) return
+        edit = { kind: 'offsetChordTail', at: tick, delta: direction }
       } else if (palette && (left || right || up || down)) {
         edit = { kind: 'changeSymbol', at: tick, direction: left ? 0 : right ? 1 : up ? 2 : 3 }
       } else if (left || right) {
@@ -1352,7 +1512,9 @@
         edit = { kind: 'setDegree', at: tick, index: digit - 1, seventh: shift }
       }
     } else if (mode === 'Section') {
-      if (left || right) {
+      if (key === 'w') {
+        openSectionInput()
+      } else if (left || right) {
         if (melodyHold === 'd') {
           if (tick === 0) { status = 'The first section cannot be moved'; return }
           const to = left ? view?.previous_chord : view?.next_chord
@@ -1457,6 +1619,17 @@
       return
     }
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
+    if (bassMenu) {
+      if (!(event.repeat && ['b', 'Enter', 'Delete', 'Escape'].includes(key)) &&
+          !event.ctrlKey && !event.altKey && !event.metaKey) {
+        enqueue(() => handleBassMenu(key))
+      }
+      return
+    }
+    if (sectionInput) {
+      if (!event.altKey && !event.metaKey) enqueue(() => handleSectionInput(event.key, event.ctrlKey))
+      return
+    }
     if (lyricInput) {
       if (!event.ctrlKey && !event.altKey && !event.metaKey) {
         enqueue(() => handleLyricInput(key, event.shiftKey))
@@ -1492,7 +1665,7 @@
       if (key === 'f' || key === 'g') { chordHold = key; return }
     }
     if (!event.ctrlKey && !event.altKey && !event.metaKey &&
-        ((mode === 'Section' && key === 'd') ||
+        ((mode === 'Block' && key === 'e') || (mode === 'Section' && key === 'd') ||
          ((mode === 'Melody' || mode === 'Tracks') && (key === 'd' || key === 'e' || key === 'f' || key === 'x')))) {
       if (!event.repeat) melodyHolds.add(key)
       return
@@ -1584,7 +1757,19 @@
   </aside>
   <div class="timeline">
     <canvas bind:this={canvas} aria-label="Timeline and piano roll"></canvas>
-    {#if lyricInput}
+    {#if sectionInput}
+      <div class="pron-editor" aria-label="Edit section name" bind:this={sectionEditor}>
+        <div class="pron-editor-heading"><strong>Section name</strong></div>
+        <div class="pron-editor-input section-text-input" aria-label="Section name input" bind:this={sectionTextRow}>
+          {#if sectionInput.selectAll}
+            <span class="selected-text">{sectionInput.value}</span>
+          {:else}
+            <span>{sectionInput.value.slice(0, sectionInput.cursor)}</span><i bind:this={sectionCaret}></i><span>{sectionInput.value.slice(sectionInput.cursor)}</span>
+          {/if}
+        </div>
+        <small>ASCII text · Ctrl+A Select all · Enter Apply · Esc Cancel</small>
+      </div>
+    {:else if lyricInput}
       <div class="pron-editor" aria-label="Edit note pronunciation" bind:this={lyricEditor}>
         <div class="pron-editor-heading"><strong>Pronunciation</strong><span>{pronunciationToKana(lyricInput.value) ?? 'Enter one mora'}</span></div>
         <div class="pron-editor-input" aria-label="Pronunciation input"><span>{lyricInput.value.slice(0, lyricInput.cursor)}</span><i></i><span>{lyricInput.value.slice(lyricInput.cursor)}</span></div>
@@ -1604,6 +1789,19 @@
         <span class="current">{eventEditor.modulation ? modulationLabel(eventEditor.modulation) : eventEditor.tempoChange ? tempoLabel(eventEditor.tempoChange) : eventLabel(eventEditor.kind, eventEditor.value)}</span>
         <small>{eventEditor.modulation || eventEditor.tempoChange ? '← → Method · ↑ ↓ Amount' : eventEditor.kind === 1 ? '↑ ↓ Key · ← → Major / Minor' : 'Arrows Change value'} · Enter Apply · Esc Cancel</small>
       </div>
+    {:else if bassMenu}
+      <div class="popup cursor-palette bass-popup" data-cursor-popup="true" aria-label="Choose chord bass">
+        <strong>Chord bass</strong>
+        {#each view?.chords.find(item => item.start === bassMenu?.at)?.bass_choices ?? [] as choice}
+          <span class:current={!bassMenu.remove && bassMenu.selected === choice.index}
+            class:existing-event={view?.chords.find(item => item.start === bassMenu?.at)?.bass === choice.index}
+            class:unavailable={choice.is_root}>
+            {choice.label} · {choice.pitch_name}{choice.is_root ? ' (root)' : ''}
+          </span>
+        {/each}
+        {#if bassMenu.remove}<span class="current">Remove bass on Enter</span>{/if}
+        <small>↑ ↓ Select · Enter Apply · Del Remove · B / Esc Close</small>
+      </div>
     {:else if held && mode === 'Block'}
       <div class="palette cursor-palette" aria-label="Chord relationships" bind:this={chordPalette}>
         <span>↑ {chord?.related[2] ?? '—'}</span>
@@ -1620,7 +1818,7 @@
       <div class="popup cursor-palette" aria-label="Chord timing" bind:this={chordPalette}>
         <strong>Chord end and bass</strong>
         <span>{chord ? `${chord.sounding_end - chord.sounding} sixteenths · Offset ${chord.tail_offset} · ${chord.resolved || 'N.C.'}` : 'Select a chord slot'}</span>
-        <small>{view?.next_chord == null ? '↑ ↓ Bass degree' : '← → Earlier / Later end · ↑ ↓ Bass degree'}</small>
+        <small>← → Earlier / Later end</small>
       </div>
     {/if}
     {#if toast}<div class="toast" role="status">{toast}</div>{/if}
@@ -1674,8 +1872,8 @@
 {/if}
 <footer>
   <div class="keys">
-    {#if mode === 'Block'}<span><kbd>A</kbd> Insert block</span><span><kbd>Del</kbd> Delete block</span><span><kbd>1–7</kbd> Degree</span><span><kbd>F</kbd> + ↑ ↓ Root</span><span><kbd>C/F/G</kbd> + arrows</span><span><kbd>M</kbd> Events</span><span><kbd>S</kbd> Section</span><span><kbd>Tab</kbd> Select section</span>
-    {:else if mode === 'Section'}<span><kbd>← →</kbd> Select section</span><span><kbd>D</kbd> + ← → Move start</span><span><kbd>Del</kbd> Delete section</span><span><kbd>Tab</kbd> Go to first block</span>
+    {#if mode === 'Block'}<span><kbd>A</kbd> Insert block</span><span><kbd>Del</kbd> Delete block</span><span><kbd>1–7</kbd> Degree</span><span><kbd>F</kbd> + ↑ ↓ Root</span><span><kbd>E</kbd> + ← → Section</span><span><kbd>E+Shift</kbd> + ← → Event</span><span><kbd>M</kbd> Events</span><span><kbd>S</kbd> Section</span><span><kbd>Tab</kbd> Select section</span>
+    {:else if mode === 'Section'}<span><kbd>← →</kbd> Select section</span><span><kbd>W</kbd> Edit name</span><span><kbd>D</kbd> + ← → Move start</span><span><kbd>Del</kbd> Delete section</span><span><kbd>Tab</kbd> Go to block</span>
     {:else if mode === 'Melody'}<span><kbd>A</kbd> Add</span><span><kbd>1–3</kbd> {inputLabel}</span><span><kbd>E/D/F</kbd> + ← →</span><span><kbd>C</kbd> + ↑ ↓ Scale</span><span><kbd>C+Shift</kbd> + ↑ ↓ Chord</span><span><kbd>X</kbd> + ↑ ↓</span><span><kbd>W</kbd> Pronunciation</span><span><kbd>Del</kbd> Remove</span>
     {:else}<span><kbd>↑ ↓</kbd> Track</span><span><kbd>V</kbd> Mute</span><span><kbd>Shift+V</kbd> Solo</span><span><kbd>Del</kbd> Delete</span>{/if}
     {#if workspace === 'Track'}<span><kbd>F</kbd> + ↑ ↓ Volume</span>{/if}

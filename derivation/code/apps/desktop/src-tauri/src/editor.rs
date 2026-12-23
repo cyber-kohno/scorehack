@@ -154,9 +154,18 @@ struct ChordView {
     borrowed: bool,
     root_pitch_class: Option<u8>,
     bass: Option<u8>,
+    bass_choices: Vec<BassChoice>,
     label: String,
     resolved: String,
     related: [Option<String>; 4],
+}
+
+#[derive(Serialize)]
+struct BassChoice {
+    index: u8,
+    label: String,
+    pitch_name: &'static str,
+    is_root: bool,
 }
 
 #[derive(Serialize)]
@@ -183,6 +192,7 @@ pub struct View {
     next_chord: Option<u32>,
     previous_section: Option<u32>,
     next_section: Option<u32>,
+    block_jumps: BlockJumps,
     chord_end: u32,
     outline_end: u32,
     outline_end_meter: (u32, u16),
@@ -197,8 +207,17 @@ pub struct View {
     undo: bool,
     redo: bool,
     events: Vec<EventView>,
+    key_regions: Vec<(u32, u16)>,
     marks: Vec<timeline::Mark>,
     context: [EventView; 4],
+}
+
+#[derive(Serialize)]
+struct BlockJumps {
+    previous_section: u32,
+    next_section: u32,
+    previous_event: u32,
+    next_event: u32,
 }
 
 #[derive(Serialize)]
@@ -274,6 +293,10 @@ pub enum Edit {
         lane: usize,
         value: u16,
     },
+    SetSectionName {
+        at: u32,
+        name: String,
+    },
     SetInitialKey {
         value: u16,
     },
@@ -311,9 +334,9 @@ pub enum Edit {
         at: u32,
         delta: i8,
     },
-    ChangeBass {
+    SetBass {
         at: u32,
-        delta: i8,
+        index: Option<u8>,
     },
     InsertNote {
         at: u32,
@@ -411,6 +434,12 @@ enum Delta {
         after: Vec<TrackId>,
     },
     Event(usize, Vec<Change<u16>>),
+    SectionName {
+        at: u32,
+        before: Option<u16>,
+        after: u16,
+        added: Option<String>,
+    },
     InitialMeterAndPlaceholder(Change<u16>, Change<Slot>),
     InitialKey {
         before: u16,
@@ -449,6 +478,7 @@ pub struct Editor {
     undo: Vec<Delta>,
     redo: Vec<Delta>,
     events: Maps,
+    section_names: Vec<String>,
     initial_key: u16,
     modulations: BTreeMap<u32, Modulation>,
     resolved_keys: BTreeMap<u32, u16>,
@@ -473,6 +503,10 @@ impl Default for Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             events: std::array::from_fn(|_| BTreeMap::new()),
+            section_names: timeline::SECTIONS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
             initial_key: 0,
             modulations: BTreeMap::new(),
             resolved_keys: BTreeMap::new(),
@@ -506,6 +540,63 @@ impl Editor {
             .range(..=at)
             .next_back()
             .map_or((0, self.initial_key), |(&at, &key)| (at, key))
+    }
+
+    fn event_label(&self, kind: usize, value: u16) -> String {
+        if kind == SECTION {
+            self.section_names[usize::from(value)].clone()
+        } else {
+            timeline::label(kind, value)
+        }
+    }
+
+    fn valid_section_name(name: &str) -> bool {
+        !name.trim().is_empty() && name.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+    }
+
+    fn block_jumps(&self, start: u32, end: u32) -> BlockJumps {
+        fn adjacent<T>(
+            events: &BTreeMap<u32, T>,
+            start: u32,
+            end: u32,
+            limit: u32,
+            forward: bool,
+        ) -> Option<u32> {
+            if forward {
+                events.range(end..limit).next().map(|(&at, _)| at)
+            } else {
+                events.range(..start).next_back().map(|(&at, _)| at)
+            }
+        }
+        let limit = self.harmony_end();
+        let last = *self.chords.last_key_value().expect("initial chord").0;
+        let destination = |forward: bool, sections_only: bool| {
+            let section = adjacent(&self.events[SECTION], start, end, limit, forward);
+            let mut candidates = vec![section];
+            if !sections_only {
+                candidates.extend([
+                    adjacent(&self.modulations, start, end, limit, forward),
+                    adjacent(&self.tempo_changes, start, end, limit, forward),
+                    adjacent(&self.events[METER], start, end, limit, forward),
+                ]);
+            }
+            let events = candidates.into_iter().flatten();
+            let event = if forward { events.min() } else { events.max() };
+            event
+                .and_then(|at| {
+                    self.chords
+                        .range(..=at)
+                        .next_back()
+                        .map(|(&block, _)| block)
+                })
+                .unwrap_or(if forward { last } else { 0 })
+        };
+        BlockJumps {
+            previous_section: destination(false, true),
+            next_section: destination(true, true),
+            previous_event: destination(false, false),
+            next_event: destination(true, false),
+        }
     }
 
     fn chord_sounding_start(&self, at: u32) -> u32 {
@@ -657,6 +748,7 @@ impl Editor {
             }
         };
         slot.degree = Some(degree);
+        slot.bass = None;
         Ok(Some(self.chord_edit(at, slot)))
     }
 
@@ -747,6 +839,30 @@ impl Editor {
                     borrowed: self.chord_is_borrowed(start, slot),
                     root_pitch_class,
                     bass: slot.bass,
+                    bass_choices: degree.map_or_else(Vec::new, |_| {
+                        let minor = self.key_at(start).1 >= 12;
+                        (0..7)
+                            .map(|index| {
+                                let pitch = self.root(start, index);
+                                let accidental = if minor {
+                                    (i16::from(MINOR_SCALE[index]) - i16::from(SCALE[index])) as i8
+                                } else {
+                                    0
+                                };
+                                BassChoice {
+                                    index: index as u8,
+                                    label: Degree {
+                                        index,
+                                        accidental,
+                                        symbol: "",
+                                    }
+                                    .label(),
+                                    pitch_name: timeline::PITCHES[usize::from(pitch)],
+                                    is_root: Some(pitch) == root_pitch_class,
+                                }
+                            })
+                            .collect()
+                    }),
                     label: degree.map_or_else(|| "N.C.".into(), Degree::label),
                     resolved,
                     related: degree.map_or_else(
@@ -821,6 +937,16 @@ impl Editor {
             .range(..outline_end)
             .next_back()
             .map_or((0, timeline::DEFAULTS[METER]), |(&at, &meter)| (at, meter));
+        let key_regions = std::iter::once(self.key_at(from))
+            .chain(
+                self.resolved_keys
+                    .range((
+                        std::ops::Bound::Excluded(from),
+                        std::ops::Bound::Included(through),
+                    ))
+                    .map(|(&at, &key)| (at, key)),
+            )
+            .collect();
         Ok(View {
             transposition: None,
             meter_move_target: None,
@@ -845,6 +971,8 @@ impl Editor {
                     .map(|(_, note)| note.clone())
             }),
             chord_start,
+            block_jumps: self
+                .block_jumps(chord_start, next_chord.unwrap_or(chord_start + slot.tail)),
             previous_chord: self
                 .chords
                 .range(..chord_start)
@@ -896,7 +1024,7 @@ impl Editor {
                             at,
                             kind,
                             value,
-                            label: timeline::label(kind, value),
+                            label: self.event_label(kind, value),
                             modulation: None,
                             tempo_change: None,
                         },
@@ -923,6 +1051,7 @@ impl Editor {
                         }),
                 )
                 .collect(),
+            key_regions,
             marks: timeline::marks(&self.events, from, through),
             context: std::array::from_fn(|kind| {
                 if kind == KEY {
@@ -931,7 +1060,7 @@ impl Editor {
                         at,
                         kind,
                         value,
-                        label: timeline::label(kind, value),
+                        label: self.event_label(kind, value),
                         modulation: None,
                         tempo_change: None,
                     };
@@ -942,7 +1071,7 @@ impl Editor {
                         at,
                         kind,
                         value,
-                        label: timeline::label(kind, value),
+                        label: self.event_label(kind, value),
                         modulation: None,
                         tempo_change: None,
                     };
@@ -955,7 +1084,7 @@ impl Editor {
                     at,
                     kind,
                     value,
-                    label: timeline::label(kind, value),
+                    label: self.event_label(kind, value),
                     modulation: None,
                     tempo_change: None,
                 }
@@ -1090,6 +1219,28 @@ impl Editor {
             Delta::Event(lane, changes) => {
                 for change in changes {
                     write(&mut self.events[*lane], change, forward);
+                }
+            }
+            Delta::SectionName {
+                at,
+                before,
+                after,
+                added,
+            } => {
+                if forward {
+                    if let Some(name) = added {
+                        self.section_names.push(name.clone());
+                    }
+                    self.events[SECTION].insert(*at, *after);
+                } else {
+                    if let Some(value) = before {
+                        self.events[SECTION].insert(*at, *value);
+                    } else {
+                        self.events[SECTION].remove(at);
+                    }
+                    if added.is_some() {
+                        self.section_names.pop();
+                    }
                 }
             }
             Delta::InitialMeterAndPlaceholder(meter, chord) => {
@@ -1282,11 +1433,15 @@ impl Editor {
                 } else {
                     0
                 };
-                slot.degree = Some(Degree {
+                let degree = Degree {
                     index,
                     accidental,
                     symbol,
-                });
+                };
+                if slot.degree != Some(degree) {
+                    slot.bass = None;
+                }
+                slot.degree = Some(degree);
                 self.chord_edit(at, slot)
             }
             Edit::ChangeRoot { at, direction } => {
@@ -1302,6 +1457,7 @@ impl Editor {
                     return Ok(None);
                 };
                 slot.degree = Some(Degree { symbol, ..old });
+                slot.bass = None;
                 self.chord_edit(at, slot)
             }
             Edit::SetEvent { at, lane, value } => {
@@ -1332,6 +1488,37 @@ impl Editor {
                     )
                 } else {
                     Delta::Event(lane, vec![change])
+                }
+            }
+            Edit::SetSectionName { at, name } => {
+                if !self.chords.contains_key(&at)
+                    || (at != 0 && !self.events[SECTION].contains_key(&at))
+                {
+                    return Err("Select a section first.".into());
+                }
+                let name = name.trim().to_owned();
+                if !Self::valid_section_name(&name) {
+                    return Err("Enter a nonempty ASCII section name.".into());
+                }
+                let before = self.events[SECTION].get(&at).copied();
+                let current = before.unwrap_or(timeline::DEFAULTS[SECTION]);
+                if self.section_names[usize::from(current)] == name {
+                    return Ok(None);
+                }
+                let (after, added) = match self.section_names.iter().position(|item| item == &name)
+                {
+                    Some(index) => (index as u16, None),
+                    None => (
+                        u16::try_from(self.section_names.len())
+                            .map_err(|_| "Too many section names.")?,
+                        Some(name),
+                    ),
+                };
+                Delta::SectionName {
+                    at,
+                    before,
+                    after,
+                    added,
                 }
             }
             Edit::SetInitialKey { value } => {
@@ -1506,14 +1693,22 @@ impl Editor {
                 slot.tail_offset = offset as i8;
                 self.chord_edit(at, slot)
             }
-            Edit::ChangeBass { at, delta } => {
+            Edit::SetBass { at, index } => {
                 let mut slot = self.slot(at)?;
-                if slot.degree.is_none() {
-                    return Err("Select a chord first.".into());
+                let degree = slot.degree.ok_or("Select a chord first.")?;
+                if let Some(index) = index {
+                    if index >= 7
+                        || self.root(at, usize::from(index)) == self.degree_root(at, degree)
+                    {
+                        return Err(
+                            "The bass must be a different pitch from the chord root.".into()
+                        );
+                    }
                 }
-                let next = (slot.bass.map_or(0, |bass| bass + 1) as i16 + i16::from(delta))
-                    .rem_euclid(8) as u8;
-                slot.bass = next.checked_sub(1);
+                if slot.bass == index {
+                    return Ok(None);
+                }
+                slot.bass = index;
                 self.chord_edit(at, slot)
             }
             Edit::InsertNote { at, length, pitch } => {
@@ -1756,15 +1951,30 @@ impl Editor {
             let Some(degree) = slot.degree else { continue };
             let root = self.degree_root(at, degree);
             let tones = crate::music::intervals(degree.symbol).expect("validated chord symbol");
-            keys.extend(tones.iter().map(|offset| PlaybackNote {
-                start,
-                end: boundary,
-                pitch: 48 + root + offset,
-            }));
+            let bass_pitch = slot.bass.map_or(root, |bass| self.root(at, bass as usize));
+            let bass_offset = (bass_pitch + 12 - root) % 12;
+            let inversion = slot.bass.is_some()
+                && bass_offset != 0
+                && tones.iter().any(|tone| tone % 12 == bass_offset);
+            for &tone in tones {
+                if inversion && tone % 12 == bass_offset {
+                    continue;
+                }
+                let voicing = if inversion && tone < bass_offset {
+                    tone + 12
+                } else {
+                    tone
+                };
+                keys.push(PlaybackNote {
+                    start,
+                    end: boundary,
+                    pitch: 48 + root + voicing,
+                });
+            }
             bass.push(PlaybackNote {
                 start,
                 end: boundary,
-                pitch: 36 + slot.bass.map_or(root, |bass| self.root(at, bass as usize)),
+                pitch: 36 + bass_pitch,
             });
         }
         (keys, bass)
@@ -1851,6 +2061,149 @@ fn next_matching_pitch(pitch: u8, direction: i8, matches: impl Fn(u8) -> bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bass_selection_validates_inverts_and_clears_on_chord_changes() {
+        use super::*;
+        let mut editor = Editor::default();
+        assert!(editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: Some(2)
+            })
+            .is_err());
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 0,
+                seventh: false,
+            })
+            .unwrap();
+        assert!(editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: Some(0)
+            })
+            .is_err());
+        assert!(editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: Some(7)
+            })
+            .is_err());
+        editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: Some(2),
+            })
+            .unwrap();
+        let preview = editor.preview();
+        assert_eq!(preview.bass[0].pitch, 40);
+        let mut keys = preview
+            .keys
+            .iter()
+            .map(|note| note.pitch)
+            .collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, [55, 60]);
+        editor
+            .edit(Edit::ChangeRoot {
+                at: 0,
+                direction: 1,
+            })
+            .unwrap();
+        assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, None);
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, Some(2));
+        editor
+            .edit(Edit::ChangeSymbol {
+                at: 0,
+                direction: 3,
+            })
+            .unwrap();
+        assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, None);
+        editor.edit(Edit::Undo).unwrap();
+        editor.edit(Edit::SetBass { at: 0, index: None }).unwrap();
+        assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, None);
+    }
+    #[test]
+    fn outline_jumps_search_all_blocks_and_skip_events_in_the_current_block() {
+        use super::*;
+        let mut editor = Editor::default();
+        for at in [16, 32, 48, 64] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: Some(16),
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        for at in [16, 48] {
+            editor
+                .edit(Edit::SetEvent {
+                    at,
+                    lane: SECTION,
+                    value: 1,
+                })
+                .unwrap();
+        }
+        editor
+            .edit(Edit::SetTempoChange {
+                at: 32,
+                change: TempoChange::Addition { amount: 5 },
+            })
+            .unwrap();
+        editor
+            .edit(Edit::SetModulation {
+                at: 48,
+                modulation: Modulation::Fifths { amount: 1 },
+            })
+            .unwrap();
+        let middle = editor.view(0, 16, 32).unwrap().block_jumps;
+        assert_eq!((middle.previous_section, middle.next_section), (16, 48));
+        assert_eq!((middle.previous_event, middle.next_event), (16, 48));
+        let later = editor.view(0, 16, 48).unwrap().block_jumps;
+        assert_eq!((later.previous_section, later.next_section), (16, 64));
+        assert_eq!((later.previous_event, later.next_event), (32, 64));
+        let first = editor.view(0, 16, 0).unwrap().block_jumps;
+        assert_eq!(first.previous_event, 0);
+        assert_eq!(first.next_event, 16);
+    }
+    #[test]
+    fn viewport_key_regions_include_the_key_before_the_visible_range() {
+        use super::*;
+        let mut editor = Editor::default();
+        for at in [16, 32] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: Some(16),
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        editor
+            .edit(Edit::SetModulation {
+                at: 16,
+                modulation: Modulation::Fifths { amount: 1 },
+            })
+            .unwrap();
+        editor
+            .edit(Edit::SetModulation {
+                at: 32,
+                modulation: Modulation::Relative,
+            })
+            .unwrap();
+        assert_eq!(
+            editor.view(8, 40, 20).unwrap().key_regions,
+            [(0, 0), (16, 7), (32, 16)]
+        );
+        assert_eq!(
+            editor.view(16, 32, 20).unwrap().key_regions,
+            [(16, 7), (32, 16)]
+        );
+        assert_eq!(editor.view(20, 28, 20).unwrap().key_regions, [(16, 7)]);
+    }
     #[test]
     fn initial_key_follow_moves_all_tracks_and_undoes_as_one_edit() {
         use super::*;
@@ -2749,7 +3102,10 @@ mod tests {
                 seventh: false,
             },
             Edit::OffsetChordTail { at: 0, delta: -1 },
-            Edit::ChangeBass { at: 16, delta: 3 },
+            Edit::SetBass {
+                at: 16,
+                index: Some(2),
+            },
         ];
         for edit in edits {
             editor.edit(edit).unwrap();

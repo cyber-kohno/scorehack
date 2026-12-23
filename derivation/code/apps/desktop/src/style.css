@@ -63,6 +63,8 @@ canvas { display: block; width: 100%; height: 100%; }
   left: var(--cursor-left, 8px);
   max-width: calc(100% - 16px);
 }
+.bass-popup { top: 80px; }
+.popup .unavailable { color: var(--muted); opacity: .55; }
 .file-confirm {
   position: absolute;
   left: 50%;
@@ -98,6 +100,9 @@ canvas { display: block; width: 100%; height: 100%; }
 }
 .pron-editor-input i { flex: 0 0 2px; height: 1.2em; background: var(--accent); }
 .pron-editor > small { white-space: normal; }
+.section-text-input { white-space: pre; }
+.section-text-input > span, .section-text-input > i { flex-shrink: 0; }
+.section-text-input .selected-text { color: #edf4ff; background: #283b54; }
 .terminal-backdrop {
   position: fixed;
   inset: 0;
