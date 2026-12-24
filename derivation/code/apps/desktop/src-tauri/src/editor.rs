@@ -21,6 +21,13 @@ const SEVENTHS: [&str; 7] = ["M7", "m7", "m7", "M7", "7", "m7", "m7-5"];
 const MINOR_TRIADS: [&str; 7] = ["m", "m-5", "", "m", "7", "", ""];
 const MINOR_SEVENTHS: [&str; 7] = ["m7", "m7-5", "M7", "m7", "7", "M7", "7"];
 const MINOR_SCALE: [u8; 7] = [0, 2, 3, 5, 7, 8, 10];
+const SHARP_PITCHES: [&str; 12] = [
+    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+];
+
+fn bass_pitch(encoded: u8) -> u8 {
+    encoded / 2
+}
 const GROUPS: &[&[&str]] = &[
     &["", "m", "sus4", "sus2", "dim", "aug", "m-5"],
     &[
@@ -163,8 +170,11 @@ struct ChordView {
 #[derive(Serialize)]
 struct BassChoice {
     index: u8,
+    alternate_index: Option<u8>,
     label: String,
+    alternate_label: Option<String>,
     pitch_name: &'static str,
+    alternate_pitch_name: Option<&'static str>,
     is_root: bool,
 }
 
@@ -636,7 +646,7 @@ impl Editor {
         (0..12).any(|pitch| pitch_class_matches(pitch, tones) && !pitch_is_in_scale(pitch, key))
             || slot
                 .bass
-                .is_some_and(|bass| !pitch_is_in_scale(self.root(start, bass as usize), key))
+                .is_some_and(|bass| !pitch_is_in_scale(bass_pitch(bass), key))
     }
 
     fn rebuild_keys(&mut self, from: u32) {
@@ -691,12 +701,6 @@ impl Editor {
         Ok(())
     }
 
-    fn root(&self, at: u32, index: usize) -> u8 {
-        let key = self.key_at(at).1;
-        let scale = if key < 12 { SCALE } else { MINOR_SCALE };
-        (key as u8 % 12 + scale[index]) % 12
-    }
-
     fn degree_root(&self, at: u32, degree: Degree) -> u8 {
         let tonic = self.key_at(at).1 % 12;
         (tonic as i16 + i16::from(SCALE[degree.index]) + i16::from(degree.accidental))
@@ -713,6 +717,60 @@ impl Editor {
         } else {
             timeline::PITCHES[pitch]
         }
+    }
+
+    fn bass_degree_label(&self, at: u32, encoded_bass: u8) -> String {
+        let pitch = bass_pitch(encoded_bass);
+        let prefer_sharp = encoded_bass % 2 == 1;
+        let chromatic_spelling = matches!(pitch, 1 | 3 | 6 | 8 | 10);
+        let tonic = self.key_at(at).1 % 12;
+        let mut candidates = Vec::new();
+        for (index, interval) in SCALE.iter().copied().enumerate() {
+            let natural = ((tonic + u16::from(interval)) % 12) as u8;
+            for accidental in [-1_i8, 0, 1] {
+                if (i16::from(natural) + i16::from(accidental)).rem_euclid(12) == i16::from(pitch) {
+                    candidates.push((index, accidental));
+                }
+            }
+        }
+        let chosen = candidates
+            .iter()
+            .copied()
+            .filter(|(_, accidental)| chromatic_spelling && *accidental != 0)
+            .find(|(_, accidental)| {
+                if prefer_sharp {
+                    *accidental > 0
+                } else {
+                    *accidental < 0
+                }
+            })
+            .or_else(|| {
+                (!chromatic_spelling)
+                    .then(|| {
+                        candidates
+                            .iter()
+                            .copied()
+                            .find(|(_, accidental)| *accidental == 0)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                candidates.iter().copied().find(|(_, accidental)| {
+                    if prefer_sharp {
+                        *accidental > 0
+                    } else {
+                        *accidental < 0
+                    }
+                })
+            })
+            .or_else(|| candidates.first().copied())
+            .unwrap_or((0, 0));
+        let accidental = match chosen.1 {
+            1 => "#",
+            -1 => "♭",
+            _ => "",
+        };
+        format!("{accidental}{}", ROMAN[chosen.0])
     }
 
     fn change_root(&self, at: u32, direction: i8) -> Result<Option<Delta>, String> {
@@ -825,10 +883,26 @@ impl Editor {
                     let mut label = format!("{}{}", self.degree_root_name(start, d), d.symbol);
                     if let Some(bass) = slot.bass {
                         label.push('/');
-                        label.push_str(timeline::PITCHES[self.root(start, bass as usize) as usize]);
+                        let pitch = bass_pitch(bass) as usize;
+                        label.push_str(if bass % 2 == 1 {
+                            SHARP_PITCHES[pitch]
+                        } else {
+                            timeline::PITCHES[pitch]
+                        });
                     }
                     label
                 });
+                let label = degree.map_or_else(
+                    || "N.C.".into(),
+                    |d| {
+                        let mut label = d.label();
+                        if let Some(bass) = slot.bass {
+                            label.push('/');
+                            label.push_str(&self.bass_degree_label(start, bass));
+                        }
+                        label
+                    },
+                );
                 ChordView {
                     start,
                     end,
@@ -840,30 +914,25 @@ impl Editor {
                     root_pitch_class,
                     bass: slot.bass,
                     bass_choices: degree.map_or_else(Vec::new, |_| {
-                        let minor = self.key_at(start).1 >= 12;
-                        (0..7)
-                            .map(|index| {
-                                let pitch = self.root(start, index);
-                                let accidental = if minor {
-                                    (i16::from(MINOR_SCALE[index]) - i16::from(SCALE[index])) as i8
-                                } else {
-                                    0
-                                };
+                        (0..12)
+                            .map(|pitch| {
+                                let has_enharmonic = matches!(pitch, 1 | 3 | 6 | 8 | 10);
+                                let index = (pitch * 2) as u8;
                                 BassChoice {
-                                    index: index as u8,
-                                    label: Degree {
-                                        index,
-                                        accidental,
-                                        symbol: "",
-                                    }
-                                    .label(),
-                                    pitch_name: timeline::PITCHES[usize::from(pitch)],
-                                    is_root: Some(pitch) == root_pitch_class,
+                                    index,
+                                    alternate_index: has_enharmonic.then_some(index + 1),
+                                    label: self.bass_degree_label(start, index),
+                                    alternate_label: has_enharmonic
+                                        .then(|| self.bass_degree_label(start, index + 1)),
+                                    pitch_name: timeline::PITCHES[pitch as usize],
+                                    alternate_pitch_name: has_enharmonic
+                                        .then_some(SHARP_PITCHES[pitch as usize]),
+                                    is_root: Some(pitch as u8) == root_pitch_class,
                                 }
                             })
                             .collect()
                     }),
-                    label: degree.map_or_else(|| "N.C.".into(), Degree::label),
+                    label,
                     resolved,
                     related: degree.map_or_else(
                         || std::array::from_fn(|_| None),
@@ -1262,7 +1331,18 @@ impl Editor {
                         note.pitch = (i16::from(note.pitch) + shift) as u8;
                     }
                 }
-                self.initial_key = if forward { *after } else { *before };
+                let next_key = if forward { *after } else { *before };
+                let bass_shift =
+                    ((next_key % 12) as i16 - (self.initial_key % 12) as i16).rem_euclid(12) as u8;
+                if bass_shift != 0 {
+                    for slot in self.chords.values_mut() {
+                        if let Some(bass) = slot.bass {
+                            let pitch = (bass_pitch(bass) + bass_shift) % 12;
+                            slot.bass = Some(pitch * 2 + bass % 2);
+                        }
+                    }
+                }
+                self.initial_key = next_key;
                 self.rebuild_keys(0);
             }
             Delta::Modulation(changes) => {
@@ -1697,9 +1777,7 @@ impl Editor {
                 let mut slot = self.slot(at)?;
                 let degree = slot.degree.ok_or("Select a chord first.")?;
                 if let Some(index) = index {
-                    if index >= 7
-                        || self.root(at, usize::from(index)) == self.degree_root(at, degree)
-                    {
+                    if index >= 24 || bass_pitch(index) == self.degree_root(at, degree) {
                         return Err(
                             "The bass must be a different pitch from the chord root.".into()
                         );
@@ -1951,7 +2029,7 @@ impl Editor {
             let Some(degree) = slot.degree else { continue };
             let root = self.degree_root(at, degree);
             let tones = crate::music::intervals(degree.symbol).expect("validated chord symbol");
-            let bass_pitch = slot.bass.map_or(root, |bass| self.root(at, bass as usize));
+            let bass_pitch = slot.bass.map_or(root, bass_pitch);
             let bass_offset = (bass_pitch + 12 - root) % 12;
             let inversion = slot.bass.is_some()
                 && bass_offset != 0
@@ -2068,7 +2146,7 @@ mod tests {
         assert!(editor
             .edit(Edit::SetBass {
                 at: 0,
-                index: Some(2)
+                index: Some(8)
             })
             .is_err());
         editor
@@ -2087,13 +2165,13 @@ mod tests {
         assert!(editor
             .edit(Edit::SetBass {
                 at: 0,
-                index: Some(7)
+                index: Some(24)
             })
             .is_err());
         editor
             .edit(Edit::SetBass {
                 at: 0,
-                index: Some(2),
+                index: Some(8),
             })
             .unwrap();
         let preview = editor.preview();
@@ -2113,7 +2191,7 @@ mod tests {
             .unwrap();
         assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, None);
         editor.edit(Edit::Undo).unwrap();
-        assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, Some(2));
+        assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, Some(8));
         editor
             .edit(Edit::ChangeSymbol {
                 at: 0,
@@ -2124,6 +2202,93 @@ mod tests {
         editor.edit(Edit::Undo).unwrap();
         editor.edit(Edit::SetBass { at: 0, index: None }).unwrap();
         assert_eq!(editor.view(0, 16, 0).unwrap().chords[0].bass, None);
+    }
+
+    #[test]
+    fn bass_choices_include_chromatic_notes_and_keep_enharmonic_spelling() {
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 0,
+                seventh: false,
+            })
+            .unwrap();
+        let choices = editor.view(0, 16, 0).unwrap().chords.remove(0).bass_choices;
+        assert_eq!(choices.len(), 12);
+        let c_sharp = &choices[1];
+        assert_eq!(c_sharp.pitch_name, "D♭");
+        assert_eq!(c_sharp.alternate_pitch_name, Some("C♯"));
+        editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: c_sharp.alternate_index,
+            })
+            .unwrap();
+        let view = editor.view(0, 16, 0).unwrap();
+        assert_eq!(view.chords[0].resolved, "C/C♯");
+        assert_eq!(view.chords[0].label, "Ⅰ/#Ⅰ");
+        editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: Some(c_sharp.index),
+            })
+            .unwrap();
+        let view = editor.view(0, 16, 0).unwrap();
+        assert_eq!(view.chords[0].resolved, "C/D♭");
+        assert_eq!(view.chords[0].label, "Ⅰ/♭Ⅱ");
+    }
+
+    #[test]
+    fn natural_bass_notes_prefer_their_unaltered_scale_degree() {
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 0,
+                seventh: false,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: Some(22),
+            })
+            .unwrap();
+        let chord = &editor.view(0, 16, 0).unwrap().chords[0];
+        assert_eq!(chord.label, "Ⅰ/Ⅶ");
+        assert_eq!(chord.resolved, "C/B");
+    }
+
+    #[test]
+    fn initial_scale_changes_transpose_on_chord_basses_with_undo() {
+        let mut editor = Editor::default();
+        editor
+            .edit(Edit::SetDegree {
+                at: 0,
+                index: 2,
+                seventh: false,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::SetBass {
+                at: 0,
+                index: Some(12),
+            })
+            .unwrap();
+        let before = editor.view(0, 16, 0).unwrap().chords.remove(0);
+        assert_eq!(before.label, "Ⅲm/♭Ⅴ");
+        assert_eq!(before.resolved, "Em/G♭");
+
+        editor.edit(Edit::SetInitialKey { value: 2 }).unwrap();
+        let after = editor.view(0, 16, 0).unwrap().chords.remove(0);
+        assert_eq!(after.label, "Ⅲm/♭Ⅴ");
+        assert_eq!(after.resolved, "G♭m/A♭");
+
+        editor.edit(Edit::Undo).unwrap();
+        let restored = editor.view(0, 16, 0).unwrap().chords.remove(0);
+        assert_eq!(restored.label, before.label);
+        assert_eq!(restored.resolved, before.resolved);
     }
     #[test]
     fn outline_jumps_search_all_blocks_and_skip_events_in_the_current_block() {
@@ -3104,7 +3269,7 @@ mod tests {
             Edit::OffsetChordTail { at: 0, delta: -1 },
             Edit::SetBass {
                 at: 16,
-                index: Some(2),
+                index: Some(10),
             },
         ];
         for edit in edits {
@@ -3114,7 +3279,9 @@ mod tests {
         assert_eq!(preview.tempos, vec![(0, 108), (16, 128)]);
         assert_eq!((preview.bass[1].start, preview.bass[1].pitch), (15, 41));
         assert_eq!(preview.keys[0].end, 15);
-        assert_eq!(editor.view(0, 32, 16).unwrap().chords[1].resolved, "Dm/F");
+        let view = editor.view(0, 32, 16).unwrap();
+        assert_eq!(view.chords[1].resolved, "Dm/F");
+        assert_eq!(view.chords[1].label, "Ⅰm/♭Ⅲ");
         editor
             .edit(Edit::ResizeChord {
                 at: 0,

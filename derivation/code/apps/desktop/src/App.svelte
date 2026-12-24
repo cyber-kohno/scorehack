@@ -16,7 +16,7 @@
     pitch_classes: number; borrowed: boolean
     root_pitch_class: number | null
     bass: number | null; label: string; resolved: string; related: (string | null)[]
-    bass_choices: { index: number; label: string; pitch_name: string; is_root: boolean }[]
+    bass_choices: { index: number; alternate_index: number | null; label: string; alternate_label: string | null; pitch_name: string; alternate_pitch_name: string | null; is_root: boolean }[]
   }
   type Modulation =
     | { method: 'fifths' | 'semitones'; amount: number }
@@ -262,7 +262,7 @@
     } else if (key === 'Delete') {
       if (block.bass !== null) current.remove = true
     } else if (key === 'Enter') {
-      const choice = block.bass_choices.find(item => item.index === current.selected)
+      const choice = block.bass_choices.find(item => item.index === current.selected || item.alternate_index === current.selected)
       if (!current.remove && (!choice || choice.is_root)) return
       try {
         await read({ kind: 'setBass', at: current.at, index: current.remove ? null : current.selected })
@@ -274,13 +274,16 @@
       }
     } else if (key === 'ArrowUp' || key === 'ArrowDown') {
       const choices = block.bass_choices.filter(item => !item.is_root)
-      const index = choices.findIndex(item => item.index === current.selected)
+      const index = choices.findIndex(item => item.index === current.selected || item.alternate_index === current.selected)
       const step = key === 'ArrowUp' ? -1 : 1
       current.selected = choices[(Math.max(0, index) + step + choices.length) % choices.length].index
       current.remove = false
-    } else if (/^[1-7]$/.test(key)) {
-      const choice = block.bass_choices.find(item => item.index === Number(key) - 1)
-      if (choice && !choice.is_root) { current.selected = choice.index; current.remove = false }
+    } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      const choice = block.bass_choices.find(item => item.index === current.selected || item.alternate_index === current.selected)
+      if (choice?.alternate_index !== null && choice?.alternate_index !== undefined) {
+        current.selected = key === 'ArrowLeft' ? choice.index : choice.alternate_index
+        current.remove = false
+      }
     }
   }
 
@@ -475,8 +478,14 @@
     const playbackChord = view && previewPosition !== undefined
       ? soundingChordAt(view, Math.min(previewPosition, view.outline_end - 1))
       : undefined
-    const outlineFocus = workspace === 'Outline' && view
+    const outlineFocus = (workspace === 'Outline' || previewPosition !== undefined) && view
       ? previewPosition === undefined ? view.chords.find(item => item.start === view?.chord_start) : playbackChord
+      : undefined
+    const trackFocusAt = focusedNoteId !== undefined && mode === 'Melody'
+      ? view?.notes.find(item => item.id === focusedNoteId)?.start ?? tick
+      : tick
+    const trackFocus = workspace === 'Track' && previewPosition === undefined
+      ? view?.chords.find(item => trackFocusAt >= item.start && trackFocusAt < item.end)
       : undefined
     if (outlineFocus) {
       const left = Math.min(gridRight, Math.max(gutter, x(outlineFocus.sounding)))
@@ -505,7 +514,8 @@
       const width = (n.end - n.start) * unit - 2
       const height = row - 6
       const radius = 5
-      const dimmed = mode === 'Tracks' || (outlineFocus && (n.start < outlineFocus.sounding || n.start >= outlineFocus.sounding_end))
+      const dimmed = (mode === 'Tracks' && previewPosition === undefined) ||
+        (outlineFocus && (n.start < outlineFocus.sounding || n.start >= outlineFocus.sounding_end))
       ctx.beginPath()
       ctx.roundRect(left, top, width, height, radius)
       const isFocused = !previewActive && focusedNoteId === n.id && mode === 'Melody'
@@ -660,13 +670,15 @@
       const selected = previewPosition === undefined
         ? mode === 'Block' && item.start === tick
         : item === playbackChord
-      rect(left + 1, chordLaneTop, right - left - 2, chordLaneHeight, selected ? colors.active : colors.chord)
+      const trackFocused = previewPosition === undefined && trackFocus?.start === item.start
+      const fill = selected ? colors.active : trackFocused ? 'rgba(126, 204, 238, 0.30)' : colors.chord
+      rect(left + 1, chordLaneTop, right - left - 2, chordLaneHeight, fill)
       ctx.save()
       ctx.beginPath()
       ctx.rect(left, chordLaneTop, right - left, chordLaneHeight)
       ctx.clip()
       text(item.label, left + 9, chordLaneTop + 16, 14, item.borrowed ? colors.borrowedChord : colors.text)
-      text(item.resolved, left + 9, chordLaneTop + 31, 10, item.borrowed ? colors.borrowedChord : colors.label)
+      text(item.resolved, left + 9, chordLaneTop + 31, 10, colors.label)
       ctx.restore()
     })
     ctx.restore()
@@ -1793,14 +1805,16 @@
       <div class="popup cursor-palette bass-popup" data-cursor-popup="true" aria-label="Choose chord bass">
         <strong>Chord bass</strong>
         {#each view?.chords.find(item => item.start === bassMenu?.at)?.bass_choices ?? [] as choice}
-          <span class:current={!bassMenu.remove && bassMenu.selected === choice.index}
-            class:existing-event={view?.chords.find(item => item.start === bassMenu?.at)?.bass === choice.index}
+          {@const selectedChoice = bassMenu.selected === choice.index || bassMenu.selected === choice.alternate_index}
+          {@const existingBass = view?.chords.find(item => item.start === bassMenu?.at)?.bass}
+          <span class:current={!bassMenu.remove && selectedChoice}
+            class:existing-event={existingBass === choice.index || existingBass === choice.alternate_index}
             class:unavailable={choice.is_root}>
-            {choice.label} · {choice.pitch_name}{choice.is_root ? ' (root)' : ''}
+            {selectedChoice && bassMenu.selected === choice.alternate_index ? choice.alternate_label : choice.label} · {selectedChoice && bassMenu.selected === choice.alternate_index ? choice.alternate_pitch_name : choice.pitch_name}{choice.is_root ? ' (root)' : ''}
           </span>
         {/each}
         {#if bassMenu.remove}<span class="current">Remove bass on Enter</span>{/if}
-        <small>↑ ↓ Select · Enter Apply · Del Remove · B / Esc Close</small>
+        <small>↑ ↓ Select pitch · ← → Flat / sharp · Enter Apply · Del Remove · B / Esc Close</small>
       </div>
     {:else if held && mode === 'Block'}
       <div class="palette cursor-palette" aria-label="Chord relationships" bind:this={chordPalette}>

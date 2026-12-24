@@ -1,6 +1,6 @@
 use super::*;
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,7 +161,7 @@ impl Editor {
         let requested_track_order = project.track_order;
         let version = project.version;
         let tracks = match (version, project.tracks, project.melody) {
-            (3 | 4 | 5 | VERSION, Some(tracks), None) => tracks,
+            (3 | 4 | 5 | 6 | VERSION, Some(tracks), None) => tracks,
             (2, None, Some(notes)) => vec![TrackRecord {
                 info: Track::initial().info,
                 notes,
@@ -233,7 +233,8 @@ impl Editor {
                 };
                 let tail_offset = record.tail_offset.unwrap_or(0);
                 let limit = -CHORD_TAIL_LIMIT..=CHORD_TAIL_LIMIT;
-                if record.bass.is_some_and(|bass| bass >= 7)
+                let bass_limit = if version < 7 { 7 } else { 24 };
+                if record.bass.is_some_and(|bass| bass >= bass_limit)
                     || !limit.contains(&tail_offset)
                     || record.offset.is_some_and(|offset| !limit.contains(&offset))
                 {
@@ -402,6 +403,7 @@ impl Editor {
             }
         }
         editor.validate_structure()?;
+        editor.rebuild_keys(0);
         // Earlier projects stored minor degrees relative to the natural minor scale.
         // Chromatic degree spelling uses major-scale intervals, as in ScoreHack.
         if version < 5 {
@@ -421,6 +423,19 @@ impl Editor {
                         - i16::from(SCALE[degree.index]))
                         as i8;
                 }
+            }
+        }
+        if version < 7 {
+            let old_basses = editor
+                .chords
+                .iter()
+                .filter_map(|(&at, slot)| slot.bass.map(|index| (at, index)))
+                .collect::<Vec<_>>();
+            for (at, index) in old_basses {
+                let key = editor.key_at(at).1;
+                let scale = if key >= 12 { MINOR_SCALE } else { SCALE };
+                let pitch = ((key % 12) as u8 + scale[index as usize]) % 12;
+                editor.chords.get_mut(&at).unwrap().bass = Some(pitch * 2);
             }
         }
         Ok(editor)
@@ -592,7 +607,8 @@ mod tests {
         assert!(decoded.undo.is_empty());
         decoded.edit(Edit::SetInitialKey { value: 2 }).unwrap();
         decoded.edit(Edit::SetInitialTempo { value: 120 }).unwrap();
-        assert_eq!(decoded.view(0, 32, 16).unwrap().chords[1].resolved, "A/D♭");
+        let view = decoded.view(0, 32, 16).unwrap();
+        assert_eq!(view.chords[1].resolved, "A/E♭");
         assert_eq!(
             decoded.preview().tempos,
             vec![(0, 120), (16, 132), (end, 99)]

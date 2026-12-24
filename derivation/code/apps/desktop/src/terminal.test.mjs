@@ -140,6 +140,10 @@ test('completion matches text anywhere in available command names and argument v
   const fluteDefs = trackCommandDefinitions(['vo1'], ['flute', 'pan_flute'])
   const exactWithAlternatives = 'mod inst vo1 flute'
   assert.deepEqual(commandCandidates(exactWithAlternatives, exactWithAlternatives.length, 'track/select', fluteDefs), ['flute', 'pan_flute'])
+  const broadMatch = candidates('a')
+  assert.equal(broadMatch[0], 'add')
+  assert.ok(broadMatch.includes('restart'))
+  assert.ok(broadMatch.indexOf('add') < broadMatch.indexOf('restart'))
 })
 test('initial scale supports optional follow direction, completion, and help', () => {
   const scope = 'outline/block'

@@ -226,7 +226,11 @@ export function commandCandidates(
   const { start, token } = activeTokenRange(line, cursor)
   const prefix = words(line.slice(0, start))
   const context = completionContext(prefix, token, scope, definitions)
-  const choices = context.options.filter(choice => choice.includes(token))
+  const matching = context.options.filter(choice => choice.includes(token))
+  const choices = [
+    ...matching.filter(choice => choice.startsWith(token)),
+    ...matching.filter(choice => !choice.startsWith(token)),
+  ]
   // Skip the popup when the only candidate is already entered.
   if (choices.length === 1 && choices[0] === token) return []
   return choices
