@@ -154,6 +154,7 @@ impl Slot {
 struct ChordView {
     start: u32,
     end: u32,
+    has_boundary_event: bool,
     sounding: u32,
     sounding_end: u32,
     tail_offset: i8,
@@ -198,6 +199,7 @@ pub struct View {
     note_next: Option<Note>,
     note_end_meter: Option<u16>,
     chord_start: u32,
+    chord_beat_length: u32,
     previous_chord: Option<u32>,
     next_chord: Option<u32>,
     previous_section: Option<u32>,
@@ -285,6 +287,20 @@ pub enum Edit {
         #[serde(default)]
         allow_removal: bool,
     },
+    DeleteChordRange {
+        first: u32,
+        last: u32,
+        #[serde(default)]
+        allow_removal: bool,
+    },
+    SplitChord {
+        at: u32,
+        boundary: u32,
+    },
+    MergeChords {
+        left: u32,
+        right: u32,
+    },
     SetDegree {
         at: u32,
         index: usize,
@@ -366,6 +382,11 @@ pub enum Edit {
         to: NoteRef,
         direction: i8,
         constraint: PitchConstraint,
+    },
+    MoveNoteRange {
+        from: NoteRef,
+        to: NoteRef,
+        delta: i32,
     },
     UpdateNote {
         at: u32,
@@ -614,6 +635,12 @@ impl Editor {
             .range(..at)
             .next_back()
             .map_or(0, |(_, previous)| previous.sounding_end(at) as u32)
+    }
+
+    fn has_chord_boundary_event(&self, at: u32) -> bool {
+        self.events.iter().any(|map| map.contains_key(&at))
+            || self.modulations.contains_key(&at)
+            || self.tempo_changes.contains_key(&at)
     }
 
     fn sounding_chord_pitch_classes(&self, at: u32) -> u16 {
@@ -906,6 +933,7 @@ impl Editor {
                 ChordView {
                     start,
                     end,
+                    has_boundary_event: self.has_chord_boundary_event(start),
                     sounding: self.chord_sounding_start(start),
                     sounding_end: slot.sounding_end(end) as u32,
                     tail_offset: slot.tail_offset,
@@ -1040,6 +1068,11 @@ impl Editor {
                     .map(|(_, note)| note.clone())
             }),
             chord_start,
+            chord_beat_length: timeline::beat_length(timeline::value(
+                &self.events,
+                METER,
+                chord_start,
+            )),
             block_jumps: self
                 .block_jumps(chord_start, next_chord.unwrap_or(chord_start + slot.tail)),
             previous_chord: self
@@ -1211,15 +1244,12 @@ impl Editor {
             Delta::NoteChanges(id, changes) => {
                 let notes = &mut self.tracks.get_mut(id).expect("track in history").notes;
                 for (before, after) in changes.iter() {
-                    notes.remove(&before.start);
-                    notes.insert(
-                        before.start,
-                        if forward {
-                            after.clone()
-                        } else {
-                            before.clone()
-                        },
-                    );
+                    let source = if forward { before } else { after };
+                    notes.remove(&source.start);
+                }
+                for (before, after) in changes.iter() {
+                    let destination = if forward { after } else { before };
+                    notes.insert(destination.start, destination.clone());
                 }
             }
             Delta::AddTrack(info) => {
@@ -1498,6 +1528,57 @@ impl Editor {
                 keep_modulation,
                 allow_removal,
             } => self.delete_chord_interval(at, keep_modulation, allow_removal)?,
+            Edit::DeleteChordRange {
+                first,
+                last,
+                allow_removal,
+            } => self.delete_chord_range(first, last, allow_removal)?,
+            Edit::SplitChord { at, boundary } => {
+                let slot = self.slot(at)?;
+                let end = self.next(at).map_or(at + slot.tail, |(next, _)| next);
+                if boundary <= at || boundary >= end {
+                    return Err("Choose a beat inside the chord block.".into());
+                }
+                // The previous slot owns the incoming offset. Move only the outgoing offset.
+                let left = Slot {
+                    tail: boundary - at,
+                    tail_offset: 0,
+                    ..slot
+                };
+                let right = Slot {
+                    tail: end - boundary,
+                    ..slot
+                };
+                Delta::Chord(vec![
+                    (at, Some(slot), Some(left)),
+                    (boundary, None, Some(right)),
+                ])
+            }
+            Edit::MergeChords { left, right } => {
+                let left_slot = self.slot(left)?;
+                let (next, right_slot) = self.next(left).ok_or("Select two adjacent blocks.")?;
+                if right != next {
+                    return Err("Select two adjacent blocks.".into());
+                }
+                if self.has_chord_boundary_event(right) {
+                    return Err(
+                        "Move or remove the timeline events at the shared boundary before merging."
+                            .into(),
+                    );
+                }
+                let end = self
+                    .next(right)
+                    .map_or(right + right_slot.tail, |(next, _)| next);
+                let merged = Slot {
+                    tail: end - left,
+                    tail_offset: right_slot.tail_offset,
+                    ..left_slot
+                };
+                Delta::Chord(vec![
+                    (left, Some(left_slot), Some(merged)),
+                    (right, Some(right_slot), None),
+                ])
+            }
             Edit::SetDegree { at, index, seventh } => {
                 let mut slot = self.slot(at)?;
                 let minor = self.key_at(at).1 >= 12;
@@ -1872,6 +1953,45 @@ impl Editor {
                 if changes.is_empty() {
                     return Ok(None);
                 }
+                Delta::NoteChanges(track_id, changes)
+            }
+            Edit::MoveNoteRange { from, to, delta } => {
+                if from.at >= to.at {
+                    return Err("Select at least two notes to move together.".into());
+                }
+                let first = self.selected_note(track_id, from.at, from.id)?;
+                let last = self.selected_note(track_id, to.at, to.id)?;
+                if delta == 0 {
+                    return Ok(None);
+                }
+                let start = first
+                    .start
+                    .checked_add_signed(delta)
+                    .ok_or(NOTE_OUTSIDE_OUTLINE)?;
+                let end = last
+                    .end
+                    .checked_add_signed(delta)
+                    .ok_or(NOTE_OUTSIDE_OUTLINE)?;
+                if end > self.harmony_end() {
+                    return Err(NOTE_OUTSIDE_OUTLINE.into());
+                }
+                let notes = &self.tracks[&track_id].notes;
+                let previous = notes.range(..first.start).next_back();
+                let next = notes.range(last.start + 1..).next();
+                if previous.is_some_and(|(_, note)| note.end > start)
+                    || next.is_some_and(|(_, note)| note.start < end)
+                {
+                    return Err("The selected notes cannot move past neighboring notes.".into());
+                }
+                let changes = notes
+                    .range(first.start..=last.start)
+                    .map(|(_, before)| {
+                        let mut after = before.clone();
+                        after.start = before.start - first.start + start;
+                        after.end = before.end - first.start + start;
+                        (before.clone(), after)
+                    })
+                    .collect();
                 Delta::NoteChanges(track_id, changes)
             }
             Edit::UpdateNote {
@@ -2914,6 +3034,45 @@ mod tests {
             |editor: &Editor| [0, 15, 20].map(|at| editor.note_at(FIRST_TRACK, at).unwrap().pitch);
         assert_eq!(pitches(&editor), [64, 68, 65]);
         editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.encode().unwrap(), before);
+    }
+
+    #[test]
+    fn move_note_range_preserves_gaps_lengths_and_history() {
+        let mut editor = Editor::default();
+        for (at, length, pitch) in [(2, 2, 60), (6, 3, 64), (13, 2, 67)] {
+            editor.edit(Edit::InsertNote { at, length, pitch }).unwrap();
+        }
+        let move_range = |editor: &mut Editor, first, last, delta| {
+            let from = NoteRef {
+                at: first,
+                id: editor.note_at(FIRST_TRACK, first).unwrap().id,
+            };
+            let to = NoteRef {
+                at: last,
+                id: editor.note_at(FIRST_TRACK, last).unwrap().id,
+            };
+            editor.edit(Edit::MoveNoteRange { from, to, delta })
+        };
+        let before = editor.encode().unwrap();
+        assert!(move_range(&mut editor, 2, 6, -3).is_err());
+        assert!(move_range(&mut editor, 2, 6, 5).is_err());
+        assert_eq!(editor.encode().unwrap(), before);
+
+        move_range(&mut editor, 2, 6, 4).unwrap();
+        let first = editor.note_at(FIRST_TRACK, 6).unwrap();
+        let last = editor.note_at(FIRST_TRACK, 10).unwrap();
+        assert_eq!(
+            (first.end, first.pitch, last.end, last.pitch),
+            (8, 60, 13, 64)
+        );
+        let after = editor.encode().unwrap();
+        assert_eq!(Editor::decode(&after).unwrap().encode().unwrap(), after);
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.encode().unwrap(), before);
+        editor.edit(Edit::Redo).unwrap();
+        assert_eq!(editor.encode().unwrap(), after);
+        move_range(&mut editor, 6, 10, -4).unwrap();
         assert_eq!(editor.encode().unwrap(), before);
     }
 
@@ -4024,6 +4183,138 @@ mod tests {
     }
 
     #[test]
+    fn merge_chords_keeps_the_left_chord_and_protects_boundary_events() {
+        let mut editor = Editor::default();
+        for at in [16, 20] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: None,
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        for (at, index) in [(0, 0), (16, 4)] {
+            editor
+                .edit(Edit::SetDegree {
+                    at,
+                    index,
+                    seventh: false,
+                })
+                .unwrap();
+        }
+        editor
+            .edit(Edit::OffsetChordTail { at: 16, delta: -2 })
+            .unwrap();
+        editor
+            .edit(Edit::InsertNote {
+                at: 14,
+                length: 4,
+                pitch: 60,
+            })
+            .unwrap();
+        let merge = || Edit::MergeChords { left: 0, right: 16 };
+        assert!(editor
+            .edit(Edit::MergeChords { left: 0, right: 20 })
+            .is_err());
+        editor
+            .edit(Edit::SetEvent {
+                at: 16,
+                lane: SECTION,
+                value: 1,
+            })
+            .unwrap();
+        let with_event = editor.encode().unwrap();
+        assert!(editor.edit(merge()).is_err());
+        assert_eq!(editor.encode().unwrap(), with_event);
+        editor.edit(Edit::Undo).unwrap();
+
+        let before = editor.encode().unwrap();
+        editor.edit(merge()).unwrap();
+        let view = editor.view(0, 24, 0).unwrap();
+        assert_eq!(view.chords.len(), 2);
+        let merged = &view.chords[0];
+        assert_eq!((merged.start, merged.end, merged.sounding_end), (0, 20, 18));
+        assert_eq!(merged.resolved, "C");
+        assert_eq!(view.outline_end, 24);
+        assert_eq!((view.notes[0].note.start, view.notes[0].note.end), (14, 18));
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.encode().unwrap(), before);
+    }
+
+    #[test]
+    fn split_chord_keeps_notes_and_outer_sounding_boundaries() {
+        let mut editor = Editor::default();
+        for (at, length) in [(16, 16), (32, 4)] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: Some(length),
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        editor
+            .edit(Edit::SetDegree {
+                at: 16,
+                index: 0,
+                seventh: false,
+            })
+            .unwrap();
+        editor
+            .edit(Edit::OffsetChordTail { at: 0, delta: -2 })
+            .unwrap();
+        editor
+            .edit(Edit::OffsetChordTail { at: 16, delta: 2 })
+            .unwrap();
+        editor
+            .edit(Edit::InsertNote {
+                at: 21,
+                length: 7,
+                pitch: 60,
+            })
+            .unwrap();
+        let before = editor.encode().unwrap();
+
+        assert!(editor
+            .edit(Edit::SplitChord {
+                at: 16,
+                boundary: 23
+            })
+            .is_err());
+        assert_eq!(editor.encode().unwrap(), before);
+        editor
+            .edit(Edit::SplitChord {
+                at: 16,
+                boundary: 24,
+            })
+            .unwrap();
+
+        let view = editor.view(0, 36, 16).unwrap();
+        let left = &view.chords[1];
+        let right = &view.chords[2];
+        assert_eq!(
+            (left.start, left.end, left.sounding, left.sounding_end),
+            (16, 24, 14, 24)
+        );
+        assert_eq!(
+            (right.start, right.end, right.sounding, right.sounding_end),
+            (24, 32, 24, 34)
+        );
+        assert_eq!(left.label, right.label);
+        assert_eq!(view.outline_end, 36);
+        assert_eq!(view.notes.len(), 1);
+        assert_eq!((view.notes[0].note.start, view.notes[0].note.end), (21, 28));
+
+        let after = editor.encode().unwrap();
+        assert_eq!(Editor::decode(&after).unwrap().encode().unwrap(), after);
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.encode().unwrap(), before);
+        editor.edit(Edit::Redo).unwrap();
+        assert_eq!(editor.encode().unwrap(), after);
+    }
+
+    #[test]
     fn chord_tail_rejects_zero_length_neighbors_atomically() {
         let mut editor = Editor::default();
         editor
@@ -4090,6 +4381,58 @@ mod tests {
         );
         assert_eq!(view.outline_end, 20);
         assert_eq!(editor.preview().bass[0].end, 18);
+    }
+
+    #[test]
+    fn deleting_a_chord_range_confirms_losses_and_splices_once() {
+        let mut editor = Editor::default();
+        for at in [16, 20, 24] {
+            editor
+                .edit(Edit::InsertChord {
+                    at,
+                    length: None,
+                    allow_removal: false,
+                })
+                .unwrap();
+        }
+        editor
+            .edit(Edit::SetModulation {
+                at: 20,
+                modulation: Modulation::Semitones { amount: 2 },
+            })
+            .unwrap();
+        let delete = |allow_removal| Edit::DeleteChordRange {
+            first: 16,
+            last: 20,
+            allow_removal,
+        };
+        assert_eq!(
+            editor.edit(delete(false)).unwrap_err(),
+            "Confirm removal: 0 notes removed, 0 notes shortened, 1 timeline events removed."
+        );
+        for (at, length, pitch) in [(14, 4, 60), (19, 4, 64), (25, 2, 67)] {
+            editor.edit(Edit::InsertNote { at, length, pitch }).unwrap();
+        }
+        let before = editor.encode().unwrap();
+        let surviving_id = editor.note_at(FIRST_TRACK, 25).unwrap().id;
+        assert_eq!(
+            editor.edit(delete(false)).unwrap_err(),
+            "Confirm removal: 1 notes removed, 1 notes shortened, 1 timeline events removed."
+        );
+        assert_eq!(editor.encode().unwrap(), before);
+        editor.edit(delete(true)).unwrap();
+        assert_eq!(editor.chords.keys().copied().collect::<Vec<_>>(), [0, 16]);
+        assert_eq!(editor.harmony_end(), 20);
+        assert!(editor.modulations.is_empty());
+        assert_eq!(editor.tracks[&FIRST_TRACK].notes.len(), 2);
+        assert_eq!(editor.note_at(FIRST_TRACK, 14).unwrap().end, 16);
+        let surviving = editor.note_at(FIRST_TRACK, 17).unwrap();
+        assert_eq!((surviving.id, surviving.end), (surviving_id, 19));
+        let after = editor.encode().unwrap();
+        editor.edit(Edit::Undo).unwrap();
+        assert_eq!(editor.encode().unwrap(), before);
+        editor.edit(Edit::Redo).unwrap();
+        assert_eq!(editor.encode().unwrap(), after);
     }
 
     #[test]

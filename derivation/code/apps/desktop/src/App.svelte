@@ -13,6 +13,7 @@
 
   type Chord = {
     start: number; end: number; sounding: number; sounding_end: number; tail_offset: number
+    has_boundary_event: boolean
     pitch_classes: number; borrowed: boolean
     root_pitch_class: number | null
     bass: number | null; label: string; resolved: string; related: (string | null)[]
@@ -32,6 +33,7 @@
     transposition: { semitones: number; tracks: string[] } | null
     meter_move_target: number | null
     chord_start: number; previous_chord: number | null; next_chord: number | null; chord_end: number
+    chord_beat_length: number
     previous_section: number | null; next_section: number | null
     block_jumps: {
       previous_section: number; next_section: number; previous_event: number; next_event: number
@@ -64,6 +66,7 @@
   let dialog = $state<Dialog>()
   let eventEditor = $state<EventEditor>()
   let bassMenu = $state<{ at: number; selected: number; remove: boolean }>()
+  let splitMenu = $state<{ at: number; beatLength: number; beats: number; left: number }>()
   let eventPopupPosition = $state({ left: 60, top: 114 })
   let editingTrack = $state(1)
   let highlightedTrack = $state(1)
@@ -85,6 +88,7 @@
   let inputUnit = $state<InputUnit>(2)
   let focusedNoteId = $state<number>()
   let noteRange = $state<NoteRange>()
+  let blockRangeAnchor = $state.raw<Chord>()
   let lyricInput = $state<LyricInput>()
   let sectionInput = $state<SectionInput>()
   let status = $state('Opening editor…')
@@ -162,6 +166,7 @@
     label: '#9aacc6', text: '#edf4ff', mint: '#7ce3c6', amber: '#ffc683',
     scaleOutside: '#151e2d', scaleInside: '#192434', scaleTonic: '#292735', chord: '#243953', active: '#315b59', outOfScale: '#d7b947', borrowedChord: '#ffe35a', preview: '#45a8ff',
     cursorAvailable: '#a6e568', cursorBlocked: '#ff6666', chromaticChordTone: '#e9a1e3',
+    blockRange: '#593d45', blockRangeFocus: '#78565e',
     dimmedNote: { inScale: '#58a290', chromaticChordTone: '#a473a4', outOfScale: '#988437' },
   }
   const noteColors = { inScale: colors.mint, chromaticChordTone: colors.chromaticChordTone, outOfScale: colors.outOfScale }
@@ -182,6 +187,7 @@
       held = false
       chordHold = undefined
       noteRange = undefined
+      blockRangeAnchor = undefined
     }
     mode = next
     if (next === 'Block' || next === 'Section') lastOutlineMode = next
@@ -250,6 +256,53 @@
     const first = chord.bass_choices.find(choice => !choice.is_root)
     if (!first) return
     bassMenu = { at: chord.start, selected: chord.bass ?? first.index, remove: false }
+  }
+
+  function openSplitMenu() {
+    if (!view || !chord) return
+    const beatLength = view.chord_beat_length
+    const beats = (chord.end - chord.start) / beatLength
+    if (beats < 2) {
+      notify('A block needs at least two beats to split')
+      return
+    }
+    splitMenu = { at: chord.start, beatLength, beats, left: 1 }
+  }
+
+  function openMergeDialog() {
+    if (!blockRangeAnchor || !chord) return
+    const [left, right] = blockRangeAnchor.start < chord.start ? [blockRangeAnchor, chord] : [chord, blockRangeAnchor]
+    if (left.end !== right.start) return
+    if (right.has_boundary_event) {
+      dialog = openDialog('Cannot merge blocks', 'Move or remove the timeline events at the shared boundary before merging.', [])
+      return
+    }
+    dialog = openDialog('Merge two blocks?', 'Keep the left block’s chord across both blocks.', [
+      { label: 'Merge', action: () => enqueue(() => finishStructureEdit(
+        { kind: 'mergeChords', left: left.start, right: right.start }, left.start,
+      )) },
+    ])
+  }
+
+  async function handleSplitMenu(key: string) {
+    const current = splitMenu
+    if (!current) return
+    if (key === 'Escape' || key === 'q') {
+      splitMenu = undefined
+    } else if (key === 'ArrowLeft') {
+      current.left = Math.max(1, current.left - 1)
+    } else if (key === 'ArrowRight') {
+      current.left = Math.min(current.beats - 1, current.left + 1)
+    } else if (key === 'Enter') {
+      try {
+        await read({ kind: 'splitChord', at: current.at, boundary: current.at + current.left * current.beatLength })
+        splitMenu = undefined
+        status = 'Block split'
+      } catch (error) {
+        status = String(error)
+        notify(status)
+      }
+    }
   }
 
   async function handleBassMenu(key: string) {
@@ -346,6 +399,7 @@
       : { from: Math.max(0, targetTick - 16), through: Math.min(targetTick + 256, timelineEnd + 256) }
     if (!edit && !keepMelodyCursorPosition && !cursorNeedsClamp() && contextAt === tick && coverage.from <= window.from + 8 && coverage.through >= window.through - 8 && view?.track_id === viewedTrack) return
     const next = await invoke<View>('viewport', { ...window, cursor: requestCursor, trackId: viewedTrack, edit })
+    if (edit && mode === 'Block') blockRangeAnchor = undefined
     view = next
     if (next.edited_note) pitch = next.edited_note.pitch
     else if (focusedNoteId !== undefined) {
@@ -478,9 +532,19 @@
     const playbackChord = view && previewPosition !== undefined
       ? soundingChordAt(view, Math.min(previewPosition, view.outline_end - 1))
       : undefined
-    const outlineFocus = (workspace === 'Outline' || previewPosition !== undefined) && view
-      ? previewPosition === undefined ? view.chords.find(item => item.start === view?.chord_start) : playbackChord
+    const focusedBlock = workspace === 'Outline' && previewPosition === undefined
+      ? view?.chords.find(item => item.start === view?.chord_start)
       : undefined
+    const rangeAnchor = mode === 'Block' && previewPosition === undefined ? blockRangeAnchor : undefined
+    const blockRange = rangeAnchor
+      ? { first: Math.min(rangeAnchor.start, tick), last: Math.max(rangeAnchor.start, tick) }
+      : undefined
+    const outlineFocus = rangeAnchor && focusedBlock
+      ? {
+          sounding: Math.min(rangeAnchor.sounding, focusedBlock.sounding),
+          sounding_end: Math.max(rangeAnchor.sounding_end, focusedBlock.sounding_end),
+        }
+      : focusedBlock ?? playbackChord
     const trackFocusAt = focusedNoteId !== undefined && mode === 'Melody'
       ? view?.notes.find(item => item.id === focusedNoteId)?.start ?? tick
       : tick
@@ -497,18 +561,28 @@
     } else if (mode === 'Tracks') {
       rect(gutter, header, gridRight - gutter, drawHeight - header, 'rgba(4, 9, 17, 0.30)')
     }
-    const focusedNote = mode === 'Melody' ? view?.notes.find(item => item.id === focusedNoteId) : undefined
-    if (focusedNote && !previewActive) {
-      const left = Math.max(gutter, x(focusedNote.start))
-      const right = Math.min(gridRight, x(focusedNote.end))
+    const visibleNotes = view?.notes ?? []
+    const focusedNote = mode === 'Melody' ? visibleNotes.find(item => item.id === focusedNoteId) : undefined
+    const drawNoteColumn = (note: VocalNote, color: string) => {
+      const left = Math.max(gutter, x(note.start))
+      const right = Math.min(gridRight, x(note.end))
       if (right > left) {
-        rect(left, header, right - left, drawHeight - header, 'rgba(237, 244, 255, 0.055)')
+        rect(left, header, right - left, drawHeight - header, color)
       }
     }
-    for (const n of view?.notes ?? []) {
-      const rangeStart = noteRange ? Math.min(noteRange.anchor.at, noteRange.active.at) : Infinity
-      const rangeEnd = noteRange ? Math.max(noteRange.anchor.at, noteRange.active.at) : -Infinity
-      const inRange = !previewActive && mode === 'Melody' && noteRange && n.start >= rangeStart && n.start <= rangeEnd
+    if (mode === 'Melody' && !previewActive) {
+      if (noteRange && noteRange.anchor.at !== noteRange.active.at) {
+        const rangeStart = Math.min(noteRange.anchor.at, noteRange.active.at)
+        const rangeEnd = Math.max(noteRange.anchor.at, noteRange.active.at)
+        for (const note of visibleNotes) {
+          if (note.start >= rangeStart && note.start <= rangeEnd) {
+            drawNoteColumn(note, 'rgba(245, 70, 70, 0.38)')
+          }
+        }
+      }
+      if (focusedNote) drawNoteColumn(focusedNote, 'rgba(237, 244, 255, 0.055)')
+    }
+    for (const n of visibleNotes) {
       const left = x(n.start) + 1
       const top = y(n.pitch) + 3
       const width = (n.end - n.start) * unit - 2
@@ -530,12 +604,6 @@
         ctx.stroke()
         ctx.strokeStyle = '#fff2d6'
         ctx.lineWidth = 1.5
-        ctx.beginPath()
-        ctx.roundRect(left + 1, top + 1, width - 2, height - 2, radius - 1)
-        ctx.stroke()
-      } else if (inRange) {
-        ctx.strokeStyle = '#438fe0'
-        ctx.lineWidth = 2
         ctx.beginPath()
         ctx.roundRect(left + 1, top + 1, width - 2, height - 2, radius - 1)
         ctx.stroke()
@@ -671,7 +739,9 @@
         ? mode === 'Block' && item.start === tick
         : item === playbackChord
       const trackFocused = previewPosition === undefined && trackFocus?.start === item.start
-      const fill = selected ? colors.active : trackFocused ? 'rgba(126, 204, 238, 0.30)' : colors.chord
+      const inRange = blockRange && item.start >= blockRange.first && item.start <= blockRange.last
+      const fill = inRange ? (selected ? colors.blockRangeFocus : colors.blockRange)
+        : selected ? colors.active : trackFocused ? 'rgba(126, 204, 238, 0.30)' : colors.chord
       rect(left + 1, chordLaneTop, right - left - 2, chordLaneHeight, fill)
       ctx.save()
       ctx.beginPath()
@@ -795,6 +865,7 @@
           inputUnit = 2
           focusedNoteId = undefined
           noteRange = undefined
+          blockRangeAnchor = undefined
           editingTrack = highlightedTrack = 1
           setMode('Block')
           cameraX = targetX = 0
@@ -1003,6 +1074,7 @@
         await read(undefined, true)
       } else {
         tick = target.start
+        blockRangeAnchor = undefined
         if (mode !== 'Section') setMode('Block')
         await read()
         if (mode === 'Section' && view) {
@@ -1253,16 +1325,38 @@
         const target = left ? view.note_previous : selected ? view.note_next : view.note_here ?? view.note_next
         if (target) await selectNote(target, 3)
       } else if (selected && (hold === 'd' || hold === 'f')) {
-        if (noteRange) { status = 'Collapse the note range before editing a note'; return }
+        if (noteRange && hold === 'f') { status = 'Collapse the note range before editing a note'; return }
         const delta = direction * unitTicks(inputUnit, meter)
+        if (noteRange && noteRange.anchor.at !== noteRange.active.at) {
+          const { anchor, active } = noteRange
+          const [first, last] = anchor.at < active.at ? [anchor, active] : [active, anchor]
+          await read({ kind: 'moveNoteRange', from: { at: first.at, id: first.id }, to: { at: last.at, id: last.id }, delta })
+          noteRange = {
+            anchor: { ...anchor, at: anchor.at + delta, end: anchor.end + delta },
+            active: { ...active, at: active.at + delta, end: active.end + delta },
+          }
+          tick = active.at + delta
+          await read()
+          return
+        }
         const changes = hold === 'd' ? { start: selected.start + delta, end: selected.end + delta } : { end: selected.end + delta }
         await updateNote(selected, changes, hold === 'd')
       } else if (!hold && selected && !shift) {
-        const rangeStart = noteRange ? Math.min(noteRange.anchor.at, noteRange.active.at) : selected.start
-        const rangeEnd = noteRange ? Math.max(noteRange.anchor.at, noteRange.active.at) : selected.start
-        const target = left ? rangeStart : noteRange
-          ? (noteRange.anchor.at > noteRange.active.at ? noteRange.anchor : noteRange.active).end
-          : selected.end
+        if (noteRange && noteRange.anchor.at !== noteRange.active.at) {
+          const { anchor, active } = noteRange
+          const [first, last] = anchor.at < active.at ? [anchor, active] : [active, anchor]
+          const edge = left ? first : last
+          noteRange = undefined
+          focusedNoteId = edge.id
+          tick = edge.at
+          await read()
+          if (note) {
+            pitch = note.pitch
+            previewFocusedNote(note.pitch)
+          }
+          return
+        }
+        const target = left ? selected.start : selected.end
         if (!cursorFitsOutline(target, inputUnit, meterAt(target), view.outline_end)) return
         tick = target
         noteRange = undefined
@@ -1357,6 +1451,10 @@
     hold: 'f' | 'g' | undefined, melodyHold: MelodyHold | undefined,
   ) {
     if (dialog) return
+    if (splitMenu) {
+      if (!control) await handleSplitMenu(key)
+      return
+    }
     let edit: Edit | undefined
     let after: (() => void) | undefined
     const left = key === 'ArrowLeft'
@@ -1495,7 +1593,11 @@
     } else if (mode === 'Block') {
       if (key === 'b') {
         openBassMenu()
+      } else if (key === 'q') {
+        if (blockRangeAnchor) openMergeDialog()
+        else openSplitMenu()
       } else if (melodyHold === 'e' && (left || right) && view) {
+        blockRangeAnchor = undefined
         const jumps = view.block_jumps
         tick = shift
           ? left ? jumps.previous_event : jumps.next_event
@@ -1510,7 +1612,19 @@
       } else if (palette && (left || right || up || down)) {
         edit = { kind: 'changeSymbol', at: tick, direction: left ? 0 : right ? 1 : up ? 2 : 3 }
       } else if (left || right) {
-        tick = (left ? view?.previous_chord : view?.next_chord) ?? tick
+        if (!shift && blockRangeAnchor !== undefined) {
+          tick = left ? Math.min(blockRangeAnchor.start, tick) : Math.max(blockRangeAnchor.start, tick)
+          blockRangeAnchor = undefined
+        } else {
+          const target = left ? view?.previous_chord : view?.next_chord
+          if (target != null) {
+            const anchor = blockRangeAnchor ?? chord
+            tick = target
+            blockRangeAnchor = shift && target !== anchor?.start ? anchor : undefined
+          }
+        }
+      } else if (key === 'Escape') {
+        blockRangeAnchor = undefined
       } else if (key === 'a') {
         const at = view?.chord_end
         if (at !== undefined && view) {
@@ -1518,6 +1632,12 @@
           after = () => { tick = at }
         }
       } else if (key === 'Delete' && view) {
+        if (blockRangeAnchor !== undefined) {
+          const first = Math.min(blockRangeAnchor.start, tick)
+          const last = Math.max(blockRangeAnchor.start, tick)
+          await finishStructureEdit({ kind: 'deleteChordRange', first, last }, first)
+          return
+        }
         if (tick !== 0 && view.context[1].at === tick) chooseModulationRemoval(tick, view.next_chord)
         else edit = { kind: 'deleteChord', at: tick, keep_modulation: false }
       } else if (digit) {
@@ -1584,7 +1704,7 @@
     ], 'danger')
   }
 
-  async function applyOutlineEdit(edit: Edit) {
+  async function applyOutlineEdit(edit: Edit, focusAt?: number) {
     try {
       await read(edit)
       return true
@@ -1592,7 +1712,7 @@
       const message = String(error)
       if (!message.startsWith('Confirm removal: ')) throw error
       dialog = openDialog('Remove timeline content?', message.slice('Confirm removal: '.length), [
-        { label: 'Remove', action: () => enqueue(() => finishStructureEdit({ ...edit, allow_removal: true })) },
+        { label: 'Remove', action: () => enqueue(() => finishStructureEdit({ ...edit, allow_removal: true }, focusAt)) },
       ], 'danger')
       return false
     }
@@ -1608,8 +1728,12 @@
     dialog = openDialog('Delete chord with modulation?', 'Choose what to do with this chord’s modulation.', choices, 'danger')
   }
 
-  async function finishStructureEdit(edit: Edit) {
-    if (!await applyOutlineEdit(edit)) return
+  async function finishStructureEdit(edit: Edit, focusAt?: number) {
+    if (!await applyOutlineEdit(edit, focusAt)) return
+    if (focusAt !== undefined) {
+      tick = focusAt
+      await read()
+    }
     if (mode === 'Block') tick = view?.chord_start ?? tick
     await read()
     status = 'Ready'
@@ -1631,6 +1755,13 @@
       return
     }
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
+    if (splitMenu) {
+      if ((!event.repeat || key === 'ArrowLeft' || key === 'ArrowRight') &&
+          !event.ctrlKey && !event.altKey && !event.metaKey) {
+        enqueue(() => handleSplitMenu(key))
+      }
+      return
+    }
     if (bassMenu) {
       if (!(event.repeat && ['b', 'Enter', 'Delete', 'Escape'].includes(key)) &&
           !event.ctrlKey && !event.altKey && !event.metaKey) {
@@ -1683,7 +1814,7 @@
       return
     }
     const { code, shiftKey, ctrlKey } = event
-    if (event.repeat && (['r', 's', 'Tab', 'Escape', 'Enter'].includes(key)
+    if (event.repeat && (['q', 'r', 's', 'Tab', 'Escape', 'Enter'].includes(key)
       || key === 'Delete'
       || (mode === 'Tracks' && (key === 'v' || key === 'm')))) return
     const palette = held
@@ -1801,8 +1932,14 @@
         <span class="current">{eventEditor.modulation ? modulationLabel(eventEditor.modulation) : eventEditor.tempoChange ? tempoLabel(eventEditor.tempoChange) : eventLabel(eventEditor.kind, eventEditor.value)}</span>
         <small>{eventEditor.modulation || eventEditor.tempoChange ? '← → Method · ↑ ↓ Amount' : eventEditor.kind === 1 ? '↑ ↓ Key · ← → Major / Minor' : 'Arrows Change value'} · Enter Apply · Esc Cancel</small>
       </div>
+    {:else if splitMenu}
+      <div class="popup cursor-palette chord-popup" data-cursor-popup="true" aria-label="Split chord block">
+        <strong>Split block</strong>
+        <span class="current">{splitMenu.left} : {splitMenu.beats - splitMenu.left}</span>
+        <small>← → Change split · Enter Apply · Q / Esc Cancel</small>
+      </div>
     {:else if bassMenu}
-      <div class="popup cursor-palette bass-popup" data-cursor-popup="true" aria-label="Choose chord bass">
+      <div class="popup cursor-palette chord-popup" data-cursor-popup="true" aria-label="Choose chord bass">
         <strong>Chord bass</strong>
         {#each view?.chords.find(item => item.start === bassMenu?.at)?.bass_choices ?? [] as choice}
           {@const selectedChoice = bassMenu.selected === choice.index || bassMenu.selected === choice.alternate_index}

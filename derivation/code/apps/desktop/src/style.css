@@ -63,7 +63,7 @@ canvas { display: block; width: 100%; height: 100%; }
   left: var(--cursor-left, 8px);
   max-width: calc(100% - 16px);
 }
-.bass-popup { top: 80px; }
+.chord-popup { top: 80px; }
 .popup .unavailable { color: var(--muted); opacity: .55; }
 .file-confirm {
   position: absolute;

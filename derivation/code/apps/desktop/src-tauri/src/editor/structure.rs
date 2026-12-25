@@ -112,6 +112,7 @@ impl Editor {
             });
         };
         match delta {
+            Delta::Chord(changes) => changes.iter().for_each(|(at, _, _)| ensure(*at)),
             Delta::Note(_, before, after) => {
                 for note in before.iter().chain(after) {
                     ensure(note.start);
@@ -122,6 +123,14 @@ impl Editor {
                 for note in notes {
                     ensure(note.start);
                     ensure(note.end);
+                }
+            }
+            Delta::NoteChanges(_, changes) => {
+                for (before, after) in changes {
+                    ensure(before.start);
+                    ensure(before.end);
+                    ensure(after.start);
+                    ensure(after.end);
                 }
             }
             Delta::Event(_, changes) => changes.iter().for_each(|(at, _, _)| ensure(*at)),
@@ -332,6 +341,7 @@ impl Editor {
             Splice::Insert { at, length },
             Some((at, Slot::new(length))),
             None,
+            None,
             allow_removal,
             true,
         )
@@ -346,7 +356,14 @@ impl Editor {
         let end = self.block_end(at)?;
         if delta >= 0 {
             let length = u32::from(delta as u8) * timeline::beat_length(self.insertion_meter(end));
-            self.splice(Splice::Insert { at: end, length }, None, None, allow, false)
+            self.splice(
+                Splice::Insert { at: end, length },
+                None,
+                None,
+                None,
+                allow,
+                false,
+            )
         } else {
             let from = timeline::marks(&self.events, at + 1, end - 1)
                 .iter()
@@ -354,7 +371,14 @@ impl Editor {
                 .nth(usize::from(delta.unsigned_abs()) - 1)
                 .map(|mark| mark.at)
                 .ok_or("A chord must last at least one beat.")?;
-            self.splice(Splice::Remove { from, to: end }, None, None, allow, false)
+            self.splice(
+                Splice::Remove { from, to: end },
+                None,
+                None,
+                None,
+                allow,
+                false,
+            )
         }
     }
 
@@ -382,6 +406,31 @@ impl Editor {
             Splice::Remove { from: at, to },
             None,
             transfer,
+            Some(at),
+            allow,
+            false,
+        )
+    }
+
+    pub(super) fn delete_chord_range(
+        &self,
+        first: u32,
+        last: u32,
+        allow: bool,
+    ) -> Result<Delta, String> {
+        if first >= last {
+            return Err("Select at least two chord blocks to delete together.".into());
+        }
+        self.slot(first)?;
+        let end = self.block_end(last)?;
+        self.splice(
+            Splice::Remove {
+                from: first,
+                to: end,
+            },
+            None,
+            None,
+            None,
             allow,
             false,
         )
@@ -392,6 +441,7 @@ impl Editor {
         splice: Splice,
         blank: Option<(u32, Slot)>,
         transfer: Option<(u32, Modulation)>,
+        confirmed_modulation: Option<u32>,
         allow: bool,
         truncate_crossing_notes: bool,
     ) -> Result<Delta, String> {
@@ -496,7 +546,11 @@ impl Editor {
             .chain(self.events[METER].keys())
             .chain(self.tempo_changes.keys())
             .filter(|&&at| splice.removes(at))
-            .count();
+            .count()
+            // Single-block deletion confirms its modulation in a separate dialog.
+            + self.modulations.keys()
+                .filter(|&&at| splice.removes(at) && Some(at) != confirmed_modulation)
+                .count();
         if !allow && (removed_notes + shortened_notes + removed_events > 0) {
             return Err(format!("Confirm removal: {removed_notes} notes removed, {shortened_notes} notes shortened, {removed_events} timeline events removed."));
         }
