@@ -17,7 +17,7 @@
     pitch_classes: number; borrowed: boolean
     root_pitch_class: number | null
     bass: number | null; label: string; resolved: string; related: (string | null)[]
-    bass_choices: { index: number; alternate_index: number | null; label: string; alternate_label: string | null; pitch_name: string; alternate_pitch_name: string | null; is_root: boolean }[]
+    bass_choices: { index: number; alternate_index: number | null; label: string; alternate_label: string | null; is_root: boolean }[]
   }
   type Modulation =
     | { method: 'fifths' | 'semitones'; amount: number }
@@ -1942,13 +1942,15 @@
       <div class="popup cursor-palette chord-popup" data-cursor-popup="true" aria-label="Choose chord bass">
         <strong>Chord bass</strong>
         {#each view?.chords.find(item => item.start === bassMenu?.at)?.bass_choices ?? [] as choice}
-          {@const selectedChoice = bassMenu.selected === choice.index || bassMenu.selected === choice.alternate_index}
-          {@const existingBass = view?.chords.find(item => item.start === bassMenu?.at)?.bass}
-          <span class:current={!bassMenu.remove && selectedChoice}
-            class:existing-event={existingBass === choice.index || existingBass === choice.alternate_index}
-            class:unavailable={choice.is_root}>
-            {selectedChoice && bassMenu.selected === choice.alternate_index ? choice.alternate_label : choice.label} · {selectedChoice && bassMenu.selected === choice.alternate_index ? choice.alternate_pitch_name : choice.pitch_name}{choice.is_root ? ' (root)' : ''}
-          </span>
+          {@const flatFocused = !bassMenu.remove && bassMenu.selected === choice.index}
+          {@const sharpFocused = !bassMenu.remove && bassMenu.selected === choice.alternate_index}
+          <div class="bass-choice" class:current={flatFocused || sharpFocused} class:unavailable={choice.is_root}>
+            <span class:focused={flatFocused}>{choice.label}</span>
+            {#if choice.alternate_label !== null}
+              <span class:focused={sharpFocused}>{choice.alternate_label}</span>
+            {/if}
+            {#if choice.is_root}<span>(root)</span>{/if}
+          </div>
         {/each}
         {#if bassMenu.remove}<span class="current">Remove bass on Enter</span>{/if}
         <small>↑ ↓ Select pitch · ← → Flat / sharp · Enter Apply · Del Remove · B / Esc Close</small>
